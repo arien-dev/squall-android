@@ -1,0 +1,42 @@
+{
+  "_comment": "Generated with Node WebCrypto. Do not edit by hand. Run node tools/generate-crypto-vectors.mjs",
+  "password": "Testpasswort!123",
+  "alice": {
+    "publicJwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "nmRchA6ro2nlPE4Y5JvUGH99_DREJPU1nWjMSVCxTMU",
+      "y": "b9l1i-8y7CqVOE1BaRwVRcR9BWKsJtjAjHHhtRdfbnA"
+    },
+    "privateJwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "nmRchA6ro2nlPE4Y5JvUGH99_DREJPU1nWjMSVCxTMU",
+      "y": "b9l1i-8y7CqVOE1BaRwVRcR9BWKsJtjAjHHhtRdfbnA",
+      "d": "CYZhvm9fRba3mctNMq-JINf81v5auGrjwJhCfjZmLsc"
+    },
+    "publicKeyB64": "eyJrdHkiOiJFQyIsImNydiI6IlAtMjU2IiwieCI6Im5tUmNoQTZybzJubFBFNFk1SnZVR0g5OV9EUkVKUFUxbldqTVNWQ3hUTVUiLCJ5IjoiYjlsMWktOHk3Q3FWT0UxQmFSd1ZSY1I5QldLc0p0akFqSEhodFJkZmJuQSJ9",
+    "encryptedPrivateKey": "{\"encryptedJwkB64\":\"96CEFsQOl6rmG2idrowd7onpMN+vdGpNtvBGxlkD97NQH9ZYNe+KBEEIEC6oH3rZYPk22G8LZXETQuTQn8iVVqCFmnzIli1hOZg6hEuioxxGyou96y+gja/aDZ10BO/U7J0ro1RbQBfNdmj+/5hfACn73gknS4QD7kiORVKeznBy0HDqfnBDUhCp649FSawMZqsx8J8IDxMeKL6p6B74iNKnoK2JG8vHGehZAFriZJjKXbF9ygj8XnlK6H3oFLvY\",\"saltB64\":\"ABEiM0RVZneImaq7zN3u/w==\",\"ivB64\":\"obLD1OX2BxgpOktc\"}"
+  },
+  "bob": {
+    "publicKeyB64": "eyJrdHkiOiJFQyIsImNydiI6IlAtMjU2IiwieCI6IjJCeDNIdzF3aEQwU3MzNmYxZlp5a2JHaWtSWDBQdHVCMlRFVEdrS0ZpdkUiLCJ5IjoiVmZuNEo5bTVTcmdGZVlvVEx5TXhsdXJYdldnNDZRY2hheURKNFBGN1VRZyJ9",
+    "publicJwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "2Bx3Hw1whD0Ss36f1fZykbGikRX0PtuB2TETGkKFivE",
+      "y": "Vfn4J9m5SrgFeYoTLyMxlurXvWg46QchayDJ4PF7UQg"
+    }
+  },
+  "sharedSecretB64": "kcMrXz6VRavIueFR95EAIQvmT5N6C33PIXqymm/SOKM=",
+  "message": {
+    "plaintext": "Hallo von der Web-App 👋",
+    "encryptedPayload": "{\"ivB64\":\"Dx4tPEtaaXiHlqW0\",\"ciphertextB64\":\"8gAJCXc80jpF7vWso+lh4HN07zfDiBpnTigeZEwQ81dqrS/jjSAB6ESb\"}"
+  },
+  "file": {
+    "plaintextB64": "U1FVQUxMIFRlc3RkYXRlaSBtaXQgVW1sYXV0ZW4gw6TDtsO8",
+    "encryptedB64": "ECAwQFBgcICQoLDA7IzYS3f8CVKiRYl2vZBGNNyifTCY81BvV/sUkRnumP5/1gE8LGbG6yeoThd8VL94AjCZEg=="
+  },
+  "fixed": {
+    "msgIvHex": "0f1e2d3c4b5a69788796a5b4"
+  }
+}
