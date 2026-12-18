@@ -10,6 +10,9 @@ import com.aegischat.app.data.session.SessionVault
 import com.aegischat.app.data.ws.RealtimeClient
 import com.aegischat.app.notifications.NotificationHelper
 import com.aegischat.app.ui.calls.CallManager
+import com.aegischat.app.ui.calls.CallState
+import com.aegischat.app.ui.calls.GroupCallManager
+import com.aegischat.app.ui.calls.GroupCallState
 import com.google.firebase.FirebaseApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +31,13 @@ class AppContainer(app: Application) {
     val realtime = RealtimeClient(httpClient, api.wsUrl, { repoRef?.session?.accessToken }, appScope)
     val repository = ChatRepository(api, db, settings, cache, realtime).also { repoRef = it }
     val callManager = CallManager(app, repository, settings)
+    val groupCallManager = GroupCallManager(app, repository, settings) {
+        callManager.state.value != CallState.Idle
+    }
+
+    init {
+        callManager.isGroupCallBusy = { groupCallManager.state.value !is GroupCallState.Idle }
+    }
 }
 
 class SquallApp : Application() {

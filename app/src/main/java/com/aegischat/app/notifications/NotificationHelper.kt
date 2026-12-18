@@ -1,6 +1,7 @@
 package com.aegischat.app.notifications
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -60,6 +61,7 @@ class NotificationHelper(private val context: Context) {
         Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
+    @SuppressLint("MissingPermission")
     fun showMessageNotification(
         title: String,
         body: String,
@@ -94,6 +96,7 @@ class NotificationHelper(private val context: Context) {
         NotificationManagerCompat.from(context).notify(Random.nextInt(100000), notification)
     }
 
+    @SuppressLint("MissingPermission")
     fun showCallNotification(peer: String) {
         if (!canPostNotifications()) return
         ensureChannels()

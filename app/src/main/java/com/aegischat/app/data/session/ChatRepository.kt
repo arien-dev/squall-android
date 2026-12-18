@@ -15,6 +15,7 @@ import com.aegischat.app.data.local.MessageEntity
 import com.aegischat.app.data.local.SettingsStore
 import com.aegischat.app.data.ws.RealtimeClient
 import com.aegischat.app.data.ws.WsEvent
+import com.aegischat.app.domain.AuthResponse
 import com.aegischat.app.domain.ChatItem
 import com.aegischat.app.domain.ContactDto
 import com.aegischat.app.domain.Group
@@ -133,6 +134,20 @@ class ChatRepository(
 
     suspend fun login(identifier: String, password: String): SessionData = withContext(Dispatchers.IO) {
         val response = api.login(identifier, password)
+        completeLogin(response, identifier, password)
+    }
+
+    /**
+     * Finishes a passkey login once the WebAuthn assertion was verified by the server. The private
+     * chat key is still protected by the account password, so it is unwrapped with the password
+     * entered in the login form.
+     */
+    suspend fun completePasskeyLogin(response: AuthResponse, identifier: String, password: String): SessionData =
+        withContext(Dispatchers.IO) {
+            completeLogin(response, identifier, password)
+        }
+
+    private fun completeLogin(response: AuthResponse, identifier: String, password: String): SessionData {
         var profile = response.profile
         var publicKey = profile.publicKey
         var encryptedPrivateKey = profile.encryptedPrivateKey
@@ -168,7 +183,7 @@ class ChatRepository(
         settings.savedIdentifier = identifier
         settings.displayName = session.displayName
         settings.setReadReceipts(profile.readReceiptsEnabled)
-        session
+        return session
     }
 
     suspend fun register(username: String, password: String, inviteCode: String?): SessionData = withContext(Dispatchers.IO) {

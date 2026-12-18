@@ -7,6 +7,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -99,6 +101,10 @@ sealed class MessagePayload {
         val sdp: String? = null,
         val candidate: JsonElement? = null,
         val reason: String? = null,
+        val groupId: String? = null,
+        val groupName: String? = null,
+        val groupCall: Boolean? = null,
+        val participants: List<String>? = null,
     ) : MessagePayload() {
         override fun encode(): String = buildJsonObject {
             put("type", "call-signal")
@@ -111,6 +117,12 @@ sealed class MessagePayload {
                 sdp?.let { put("sdp", it) }
                 candidate?.let { put("candidate", it) }
                 reason?.let { put("reason", it) }
+                groupId?.let { put("groupId", it) }
+                groupName?.let { put("groupName", it) }
+                groupCall?.let { put("groupCall", it) }
+                participants?.let { list ->
+                    put("participants", buildJsonArray { list.forEach { add(JsonPrimitive(it)) } })
+                }
             }
             put("data", data)
         }.toString()
@@ -124,6 +136,10 @@ data class ParsedCallData(
     val sdp: String? = null,
     val candidate: JsonElement? = null,
     val reason: String? = null,
+    val groupId: String? = null,
+    val groupName: String? = null,
+    val groupCall: Boolean? = null,
+    val participants: List<String>? = null,
 )
 
 @Serializable

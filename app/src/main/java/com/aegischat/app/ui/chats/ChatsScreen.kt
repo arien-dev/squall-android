@@ -99,6 +99,7 @@ fun ChatsScreen(
     var contactToDelete by remember { mutableStateOf<String?>(null) }
     var chatToDelete by remember { mutableStateOf<ChatItem?>(null) }
     var groupToDelete by remember { mutableStateOf<Group?>(null) }
+    var showDeleteAll by remember { mutableStateOf(false) }
 
     val session = appState.session
     val ownName = session?.displayName ?: "SQUALL"
@@ -161,6 +162,11 @@ fun ChatsScreen(
                             onClick = { menuOpen = false; onOpenQr() },
                         )
                         DropdownMenuItem(
+                            text = { Text("Alle Chats löschen", color = colors.danger) },
+                            leadingIcon = { Icon(Icons.Filled.Delete, null, tint = colors.danger) },
+                            onClick = { menuOpen = false; showDeleteAll = true },
+                        )
+                        DropdownMenuItem(
                             text = { Text("Abmelden", color = colors.danger) },
                             leadingIcon = { Icon(Icons.Filled.Logout, null, tint = colors.danger) },
                             onClick = { menuOpen = false; onLogout() },
@@ -197,12 +203,13 @@ fun ChatsScreen(
                 SegmentButton("Gruppen", tab == 1, Modifier.weight(1f)) { tab = 1 }
             }
 
-            if (!actionError.isNullOrBlank()) {
+            val errorText = actionError
+            if (!errorText.isNullOrBlank()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(actionError, color = colors.danger, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Text(errorText, color = colors.danger, fontSize = 13.sp, modifier = Modifier.weight(1f))
                     TextButton(onClick = viewModel::clearError) { Text("OK", color = colors.accent) }
                 }
             }
@@ -328,6 +335,21 @@ fun ChatsScreen(
                 }) { Text("Löschen", color = colors.danger) }
             },
             dismissButton = { TextButton(onClick = { chatToDelete = null }) { Text("Abbrechen") } },
+        )
+    }
+
+    if (showDeleteAll) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAll = false },
+            title = { Text("Alle Chats löschen?") },
+            text = { Text("Alle Chatverläufe werden für beide Seiten gelöscht.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteAll = false
+                    viewModel.deleteAllChats()
+                }) { Text("Alle löschen", color = colors.danger) }
+            },
+            dismissButton = { TextButton(onClick = { showDeleteAll = false }) { Text("Abbrechen") } },
         )
     }
 

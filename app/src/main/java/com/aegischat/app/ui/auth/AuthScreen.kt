@@ -17,12 +17,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Numbers
 import androidx.compose.material.icons.filled.Visibility
@@ -30,6 +33,7 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -41,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -445,6 +450,23 @@ private fun LoginForm(viewModel: AuthViewModel, state: AuthUiState) {
         icon = Icons.Filled.Lock,
         modifier = Modifier.fillMaxWidth(),
     )
+    Spacer(Modifier.height(6.dp))
+    val context = LocalContext.current
+    TextButton(
+        onClick = { viewModel.loginWithPasskey(context, BuildConfig.API_BASE_URL) },
+        enabled = !state.loading,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Icon(Icons.Filled.Fingerprint, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(8.dp))
+        Text("Mit Passkey anmelden", color = colors.accent, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+    }
+    Text(
+        "Passkey nutzt deinen Gerätespeicher; dein Passwort wird weiterhin zum Entschlüsseln deines Chat-Schlüssels benötigt.",
+        color = colors.secondary,
+        fontSize = 12.sp,
+        modifier = Modifier.padding(top = 2.dp),
+    )
 }
 
 @Composable
@@ -557,6 +579,9 @@ fun AuthScreenWrapperWithInvite(
             onAuthenticated(session)
         }
     }
+    LaunchedEffect(state.registeredSession) {
+        if (state.registeredSession == null) registeredContinueHandled = false
+    }
 
     Box(
         modifier = Modifier
@@ -578,9 +603,10 @@ fun AuthScreenWrapperWithInvite(
                     SquallCard(modifier = modifier) {
                         Column(modifier = Modifier.padding(20.dp)) {
                             val registered = state.registeredSession
-                            if (state.registeredMainId != null && registered != null) {
+                            val registeredMainId = state.registeredMainId
+                            if (registeredMainId != null && registered != null) {
                                 RegistrationSuccess(
-                                    mainId = state.registeredMainId,
+                                    mainId = registeredMainId,
                                     onContinue = {},
                                     onContinueSession = { session ->
                                         if (!registeredContinueHandled) {
@@ -610,13 +636,15 @@ fun AuthScreenWrapperWithInvite(
                             } else {
                                 RegisterFormWithInvite(viewModel, state, requireInvite = publicSettings.requireInviteCode)
                             }
-                            if (!state.error.isNullOrBlank()) {
+                            val errorText = state.error
+                            val statusText = state.status
+                            if (!errorText.isNullOrBlank()) {
                                 Spacer(Modifier.height(12.dp))
-                                Text(state.error, color = colors.danger, fontSize = 14.sp)
+                                Text(errorText, color = colors.danger, fontSize = 14.sp)
                             }
-                            if (!state.status.isNullOrBlank()) {
+                            if (!statusText.isNullOrBlank()) {
                                 Spacer(Modifier.height(10.dp))
-                                Text(state.status, color = colors.secondary, fontSize = 13.sp)
+                                Text(statusText, color = colors.secondary, fontSize = 13.sp)
                             }
                             Spacer(Modifier.height(12.dp))
                             Text(
@@ -708,6 +736,7 @@ private fun RegisterFormWithInvite(viewModel: AuthViewModel, state: AuthUiState,
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ImeBringEffect(focused: Boolean, requester: BringIntoViewRequester) {
     val imeVisible = androidx.compose.foundation.layout.WindowInsets.isImeVisible

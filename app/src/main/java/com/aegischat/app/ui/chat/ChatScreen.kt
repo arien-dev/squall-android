@@ -28,8 +28,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.imeNestedScroll
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -126,7 +128,7 @@ private sealed class ChatDisplayItem {
     data class Msg(val message: ChatMessage) : ChatDisplayItem()
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
@@ -167,6 +169,7 @@ fun ChatScreen(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var renameValue by remember { mutableStateOf("") }
     var pendingCallType by remember { mutableStateOf<String?>(null) }
+    var pendingGroupCall by remember { mutableStateOf(false) }
     var showFullscreen by remember { mutableStateOf<ByteArray?>(null) }
     var fullscreenViewOnce by remember { mutableStateOf<ChatMessage?>(null) }
     var recording by remember { mutableStateOf(false) }
@@ -186,9 +189,27 @@ fun ChatScreen(
         val granted = result.values.all { it }
         appViewModel.setSuppressLock(false)
         val type = pendingCallType
+        val groupCall = pendingGroupCall
         pendingCallType = null
+        pendingGroupCall = false
         if (granted && type != null) {
-            container.callManager.startCall(viewModel.peer, type)
+            if (groupCall) {
+                val gid = viewModel.groupId
+                if (gid == null) {
+                    permissionMessage = "Gruppe nicht gefunden."
+                } else {
+                    scope.launch {
+                        val group = withContext(Dispatchers.IO) { container.repository.getGroup(gid) }
+                        if (group != null) {
+                            container.groupCallManager.startGroupCall(group, type)
+                        } else {
+                            permissionMessage = "Gruppe nicht gefunden."
+                        }
+                    }
+                }
+            } else {
+                container.callManager.startCall(viewModel.peer, type)
+            }
         } else if (!granted) {
             permissionMessage = "Mikrofon- und Kameraberechtigung werden für Anrufe benötigt."
         }
@@ -322,21 +343,29 @@ fun ChatScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (!isGroup) {
-                    IconButton(onClick = {
-                        pendingCallType = "audio"
-                        appViewModel.setSuppressLock(true)
-                        callPermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                    }) {
-                        Icon(Icons.Filled.Call, contentDescription = "Sprachanruf", tint = colors.accent)
-                    }
-                    IconButton(onClick = {
-                        pendingCallType = "video"
-                        appViewModel.setSuppressLock(true)
-                        callPermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
-                    }) {
-                        Icon(Icons.Filled.Videocam, contentDescription = "Videoanruf", tint = colors.accent)
-                    }
+                IconButton(onClick = {
+                    pendingCallType = "audio"
+                    pendingGroupCall = isGroup
+                    appViewModel.setSuppressLock(true)
+                    callPermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                }) {
+                    Icon(
+                        Icons.Filled.Call,
+                        contentDescription = if (isGroup) "Gruppen-Sprachanruf" else "Sprachanruf",
+                        tint = colors.accent,
+                    )
+                }
+                IconButton(onClick = {
+                    pendingCallType = "video"
+                    pendingGroupCall = isGroup
+                    appViewModel.setSuppressLock(true)
+                    callPermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
+                }) {
+                    Icon(
+                        Icons.Filled.Videocam,
+                        contentDescription = if (isGroup) "Gruppen-Videoanruf" else "Videoanruf",
+                        tint = colors.accent,
+                    )
                 }
                 Box {
                     IconButton(onClick = { showMenu = true }) {
@@ -594,7 +623,6 @@ fun ChatScreen(
             onDismissRequest = { showAttachment = false },
             sheetState = sheetState,
             containerColor = colors.surface,
-            windowInsets = WindowInsets.navigationBars,
         ) {
             Column(
                 modifier = Modifier
@@ -1134,7 +1162,7 @@ private fun stopRecording(
         if (duration >= 300) {
             runCatching {
                 val bytes = file.readBytes()
-                viewModel.sendVoice(bytes, duration = duration, viewOnce = viewOnce)
+                viewModel.sendVoice(bytes, durationMs = duration, viewOnce = viewOnce)
             }
         }
         file.delete()

@@ -44,7 +44,7 @@ object BiometricHelper {
         val prompt = BiometricPrompt(activity, executor, callback)
         val infoBuilder = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title)
-            .setAllowedAuthenticators(BiometricPrompt.BIOMETRIC_STRONG)
+            .setAllowedAuthenticators(androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .setNegativeButtonText("Passcode verwenden")
         if (!subtitle.isNullOrBlank()) infoBuilder.setSubtitle(subtitle)
         val info = infoBuilder.build()

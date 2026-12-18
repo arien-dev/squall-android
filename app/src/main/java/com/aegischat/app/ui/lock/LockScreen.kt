@@ -36,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.activity.compose.LocalActivity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -52,7 +53,7 @@ import java.util.Locale
 fun LockScreen(appViewModel: AppViewModel, lockViewModel: LockViewModel) {
     val state by lockViewModel.state.collectAsState()
     val colors = SquallThemeTokens.colors
-    val activity = LocalContext.current as? FragmentActivity
+    val activity = LocalActivity.current as? FragmentActivity
     val settings = appViewModel.container.settings
     val biometricEnabled by settings.biometricEnabled.collectAsState()
     val appState by appViewModel.state.collectAsState()

@@ -10,6 +10,9 @@ import com.aegischat.app.domain.MessageDto
 import com.aegischat.app.domain.PendingResponse
 import com.aegischat.app.domain.Profile
 import com.aegischat.app.domain.PublicSettings
+import com.aegischat.app.domain.SupportMessage
+import com.aegischat.app.domain.SupportParser
+import com.aegischat.app.domain.SupportTicket
 import com.aegischat.app.domain.UploadResponse
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -437,6 +440,127 @@ class ApiClient(
     fun deletePushToken(token: String) {
         val body = buildJsonObject { put("token", token) }
         request("DELETE", "/api/push/fcm", body = jsonBody(body)).use { }
+    }
+
+    // ------------------------------------------------------------ passkeys (WebAuthn)
+
+    private fun unwrapWebAuthnOptions(obj: JsonObject): JsonObject {
+        var current = obj
+        for (key in listOf("data", "options", "publicKey")) {
+            val next = current[key] as? JsonObject ?: continue
+            current = next
+        }
+        return current
+    }
+
+    private fun parseAuthResponseText(text: String): AuthResponse {
+        val root = runCatching { json.parseToJsonElement(text) }.getOrNull() as? JsonObject
+            ?: throw ApiException("Unerwartete Antwort vom Server.")
+        var obj = root
+        for (key in listOf("data", "session")) {
+            (obj[key] as? JsonObject)?.let { obj = it }
+        }
+        return try {
+            json.decodeFromJsonElement(AuthResponse.serializer(), obj)
+        } catch (e: Exception) {
+            throw ApiException("Unerwartete Antwort vom Server.")
+        }
+    }
+
+    /**
+     * Assumed worker contract (see README): remote WebAuthn begin endpoints that return public-key
+     * credential request options, and verify endpoints that return the same AuthResponse as /login.
+     */
+    fun passkeyLoginOptions(identifier: String): JsonObject {
+        val body = buildJsonObject {
+            if (identifier.isNotBlank()) put("identifier", identifier)
+        }
+        return request("POST", "/api/auth/passkey/login/options", body = jsonBody(body), auth = false).use { response ->
+            val obj = runCatching { json.parseToJsonElement(response.bodyString()).jsonObject }.getOrNull()
+                ?: throw ApiException("Unerwartete Antwort vom Server.")
+            unwrapWebAuthnOptions(obj)
+        }
+    }
+
+    fun passkeyLoginVerify(identifier: String, credential: JsonObject): AuthResponse {
+        val fields = credential.toMutableMap()
+        if (identifier.isNotBlank()) fields["identifier"] = JsonPrimitive(identifier)
+        return request("POST", "/api/auth/passkey/login/verify", body = jsonBody(JsonObject(fields)), auth = false).use { response ->
+            parseAuthResponseText(response.bodyString())
+        }
+    }
+
+    fun passkeyRegisterOptions(): JsonObject {
+        val body = buildJsonObject { put("name", "SQUALL Android") }
+        return request("POST", "/api/auth/passkey/register/options", body = jsonBody(body)).use { response ->
+            val obj = runCatching { json.parseToJsonElement(response.bodyString()).jsonObject }.getOrNull()
+                ?: throw ApiException("Unerwartete Antwort vom Server.")
+            unwrapWebAuthnOptions(obj)
+        }
+    }
+
+    fun passkeyRegisterVerify(credential: JsonObject) {
+        request("POST", "/api/auth/passkey/register/verify", body = jsonBody(credential)).use { }
+    }
+
+    // ------------------------------------------------------------ support tickets
+
+    // NOTE: src/worker.js is not present in this repository. These endpoints are an assumed
+    // contract; the UI shows a clear message when the deployed worker does not implement them.
+    fun getSupportTickets(): List<SupportTicket> {
+        return request("GET", "/api/support/tickets").use { response ->
+            val element = runCatching { json.parseToJsonElement(response.bodyString()) }.getOrNull()
+            val array = when (element) {
+                is JsonArray -> element
+                is JsonObject -> (element["tickets"] as? JsonArray)
+                    ?: (element["data"] as? JsonArray)
+                    ?: JsonArray(emptyList())
+                else -> JsonArray(emptyList())
+            }
+            array.mapNotNull { SupportParser.parseTicket(it) }
+        }
+    }
+
+    fun createSupportTicket(subject: String, message: String, category: String?): SupportTicket? {
+        val body = buildJsonObject {
+            put("subject", subject)
+            put("message", message)
+            if (!category.isNullOrBlank()) put("category", category)
+        }
+        return request("POST", "/api/support/tickets", body = jsonBody(body)).use { response ->
+            val element = runCatching { json.parseToJsonElement(response.bodyString()) }.getOrNull()
+            val obj = when (element) {
+                is JsonObject -> (element["ticket"] as? JsonObject) ?: element
+                else -> null
+            }
+            obj?.let { SupportParser.parseTicket(it) }
+        }
+    }
+
+    fun getSupportMessages(ticketId: String): List<SupportMessage> {
+        return request("GET", "/api/support/tickets/${encodePath(ticketId)}/messages").use { response ->
+            val element = runCatching { json.parseToJsonElement(response.bodyString()) }.getOrNull()
+            val array = when (element) {
+                is JsonArray -> element
+                is JsonObject -> (element["messages"] as? JsonArray)
+                    ?: (element["data"] as? JsonArray)
+                    ?: JsonArray(emptyList())
+                else -> JsonArray(emptyList())
+            }
+            array.mapNotNull { SupportParser.parseMessage(it, ticketId) }
+        }
+    }
+
+    fun sendSupportMessage(ticketId: String, message: String): SupportMessage? {
+        val body = buildJsonObject { put("message", message) }
+        return request("POST", "/api/support/tickets/${encodePath(ticketId)}/messages", body = jsonBody(body)).use { response ->
+            val element = runCatching { json.parseToJsonElement(response.bodyString()) }.getOrNull()
+            val obj = when (element) {
+                is JsonObject -> (element["message"] as? JsonObject) ?: element
+                else -> null
+            }
+            obj?.let { SupportParser.parseMessage(it, ticketId) }
+        }
     }
 
     // ------------------------------------------------------------ account

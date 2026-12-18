@@ -133,6 +133,9 @@ class CallManager(
     private var senderNumber: String = ""
     private var callType: String = "audio"
 
+    /** Set by AppContainer so an incoming 1:1 call can be rejected as busy during a group call. */
+    var isGroupCallBusy: () -> Boolean = { false }
+
     init {
         scope.launch {
             repository.updates.collect { update ->
@@ -203,6 +206,7 @@ class CallManager(
     private fun handleSignal(payload: ParsedPayload) {
         if (payload.type != "call-signal") return
         val data = payload.data ?: return
+        if (data.groupCall == true) return
         val callId = data.callId.ifBlank { return }
         val sender = payload.sender ?: return
         val recipient = payload.recipient ?: ""
@@ -216,6 +220,10 @@ class CallManager(
         when (payload.event) {
             "call-offer" -> {
                 val current = _state.value
+                if (current == CallState.Idle && isGroupCallBusy()) {
+                    scope.launch { sendSignal(peer, "call-end", callId, reason = "busy") }
+                    return
+                }
                 if (current == CallState.Idle) {
                     callType = data.callType ?: "audio"
                     senderNumber = session.mainNumber
@@ -676,7 +684,7 @@ class CallManager(
     }
 
     private open class SimpleSdpObserver : SdpObserver {
-        override fun onCreateSuccess(desc: SessionDescription?) {}
+        override fun onCreateSuccess(desc: SessionDescription) {}
         override fun onSetSuccess() {}
         override fun onCreateFailure(error: String?) {}
         override fun onSetFailure(error: String?) {}
