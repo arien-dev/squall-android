@@ -1,3 +1,6 @@
+[![Build APK](https://github.com/arien-dev/squall-android/actions/workflows/release-apk.yml/badge.svg)](https://github.com/arien-dev/squall-android/actions/workflows/release-apk.yml)
+
+
 # SQUALL – Native Android-App (Kotlin / Jetpack Compose)
 
 Dieses Repository enthält die native Android-App **SQUALL** (AegisChat) mit dem Paket
