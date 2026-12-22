@@ -96,7 +96,14 @@ fun SettingsScreen(
     var showLogout by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<String?>(null) }
 
+    var notificationPermissionGranted by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED,
+        )
+    }
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        notificationPermissionGranted = granted
         if (granted) appViewModel.setPushEnabled(true)
     }
 
@@ -274,17 +281,20 @@ fun SettingsScreen(
                     ThinDivider()
                     SettingsRow(
                         title = "Push-Benachrichtigungen",
-                        subtitle = if (!BuildConfig.HAS_FIREBASE) "Push noch nicht eingerichtet" else if (pushEnabled) "Aktiv" else "Deaktiviert",
+                        subtitle = when {
+                            !BuildConfig.HAS_FIREBASE -> "Push noch nicht eingerichtet"
+                            !pushEnabled -> "Deaktiviert"
+                            !notificationPermissionGranted -> "Berechtigung fehlt"
+                            else -> "Aktiv"
+                        },
                         icon = Icons.Filled.Notifications,
                         trailing = {
                             Switch(
-                                checked = pushEnabled && BuildConfig.HAS_FIREBASE,
+                                checked = pushEnabled && notificationPermissionGranted && BuildConfig.HAS_FIREBASE,
                                 enabled = BuildConfig.HAS_FIREBASE,
                                 onCheckedChange = { enabled ->
                                     if (enabled) {
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                                        ) {
+                                        if (!notificationPermissionGranted) {
                                             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                                         } else {
                                             appViewModel.setPushEnabled(true)

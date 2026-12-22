@@ -13,6 +13,17 @@ if (hasGoogleServices) {
     apply(plugin = "com.google.gms.google-services")
 }
 
+val releaseKeystorePath: String? = System.getenv("KEYSTORE_FILE")
+val releaseKeystorePassword: String? = System.getenv("KEYSTORE_PASSWORD")
+val releaseKeyAlias: String? = System.getenv("KEY_ALIAS")
+val releaseKeyPassword: String? = System.getenv("KEY_PASSWORD")
+val hasReleaseSigning = listOf(
+    releaseKeystorePath,
+    releaseKeystorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+).all { !it.isNullOrBlank() }
+
 android {
     namespace = "com.aegischat.app"
     compileSdk {
@@ -33,8 +44,22 @@ android {
         buildConfigField("boolean", "HAS_FIREBASE", hasGoogleServices.toString())
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
             optimization {
                 enable = true

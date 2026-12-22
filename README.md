@@ -163,6 +163,8 @@ Platform **Android 37.0** (`compileSdk = 37`, `targetSdk = 37`, `minSdk = 26`).
    FCM nicht nötig (wohl aber für Passkey-Digital-Asset-Links, siehe unten).
 2. Die heruntergeladene Datei als `app/google-services.json` ablegen. Sie ist in
    `.gitignore` ausgeschlossen und darf **nicht** eingecheckt oder geteilt werden.
+   Für den Release-Workflow den Dateiinhalt als GitHub-Secret `GOOGLE_SERVICES_JSON`
+   hinterlegen; der Workflow schreibt ihn vor dem Build nach `app/google-services.json`.
 3. Projekt neu bauen (z. B. `./gradlew assembleDebug`). `app/build.gradle.kts` prüft
    `file("google-services.json").exists()`, wendet dann das Google-Services-Plugin an und
    setzt `BuildConfig.HAS_FIREBASE = true`. Ohne Datei bleibt der Wert `false`, die App
@@ -172,34 +174,45 @@ Platform **Android 37.0** (`compileSdk = 37`, `targetSdk = 37`, `minSdk = 26`).
 5. Beim ersten Entsperren fragt die App unter Android 13+ nach `POST_NOTIFICATIONS`.
    Die Kanäle `aegis_messages` und `aegis_calls` werden beim App-Start angelegt.
 
-**Worker-/Server-Seite (im Repo nicht enthalten)**
+**Worker-/Server-Seite (separates Repo `arien-dev/SQUALL-Messenger`)**
+
+Der FCM-Push ist dort implementiert (`src/worker.js`, `src/push.js`, Migration
+`migrations/0006_fcm_tokens.sql`) und in Produktion deployt:
 
 1. Ein Firebase-Servicekonto (Project Settings → Service accounts → Generate new private
    key) anlegen. Die JSON-Datei ist ein Secret und gehört als verschlüsseltes Secret in den
-   Cloudflare Worker (z. B. `wrangler secret put FIREBASE_SERVICE_ACCOUNT`), niemals ins Repo.
-2. Der Worker muss die Registrierung `POST /api/push/fcm` mit
-   `{ "token": "...", "platform": "android" }` pro Nutzer speichern und
-   `DELETE /api/push/fcm` beim Abmelden/Opt-out entfernen. Beide Aufrufe sind im
-   Android-Client (`ApiClient.registerPushToken`/`deletePushToken`) bereits implementiert.
+   Cloudflare Worker (`npx wrangler secret put FIREBASE_SERVICE_ACCOUNT`), niemals ins Repo.
+   **Ohne dieses Secret** nimmt der Worker Tokens an (`fcmConfigured: false`), versendet
+   aber keine FCM-Push-Nachrichten.
+2. Der Worker speichert `POST /api/push/fcm` mit
+   `{ "token": "...", "platform": "android" }` pro Nutzer (max. 10 Geräte-Tokens) und
+   entfernt sie per `DELETE /api/push/fcm` beim Abmelden/Opt-out. Beide Aufrufe sind im
+   Android-Client (`ApiClient.registerPushToken`/`deletePushToken`) implementiert.
 3. Beim Empfang einer neuen Nachricht oder eines eingehenden Anrufs sendet der Worker über
-   die FCM HTTP v1 API (oder Firebase Admin SDK) an die registrierten Android-Tokens.
-   Empfohlene `data`-Felder, die `SquallMessagingService` auswertet:
+   die FCM HTTP v1 API (`buildMessagePushPayload`) an die registrierten Android-Tokens.
+   Die `data`-Felder, die `SquallMessagingService` auswertet:
    - `type`: `"message"` oder `"call"`
    - `chat_number` (Peer-ID/Absendernummer), `room_id`, `message_id`
-   - optional `title`/`body` für die Anzeige (sonst werden Standardtexte verwendet)
+   - `sender_name` sowie `title`/`body` für die Anzeige
    Die App routet die Notification in die Kanäle `aegis_messages` (Nachrichten) bzw.
    `aegis_calls` (Anrufe mit Klingelton/Vibration). Ein Tap öffnet nach dem Entsperren
    den passenden Chat; bei `type:"call"` wird das Call-Overlay angezeigt.
 4. Für Anrufe im Hintergrund sind auf dem Server keine WebRTC-Medien nötig: die App holt
    das verschlüsselte Offer nach dem Entsperren über `GET /api/messages/pending` nach.
    Die Push-Nachricht dient nur als Weckruf.
-5. Test: In der Firebase Console unter Messaging eine Testnachricht an ein Token senden
+5. Worker-Änderungen deployen (im Worker-Repo):
+   ```bash
+   npm install
+   npx wrangler d1 migrations apply aegis-db --remote
+   npx wrangler deploy
+   ```
+   Test: In der Firebase Console unter Messaging eine Testnachricht an ein Token senden
    oder ein echtes Konto mit hinterlegtem Token anschreiben. Der Status in den
    Einstellungen sollte „Aktiv“ zeigen; ohne Opt-out registriert sich das Gerät nach
    Login/Unlock erneut.
 
-Ohne `google-services.json` und ohne Worker-Push-Code bleibt die App voll funktionsfähig
-(ohne Push).
+Ohne `google-services.json`, ohne `FIREBASE_SERVICE_ACCOUNT` oder ohne Netzwerk bleibt die
+App voll funktionsfähig (ohne Push).
 
 ## Passkey (WebAuthn) einrichten
 
@@ -313,10 +326,12 @@ node tools/verify-kotlin-vectors.mjs <kotlin-output.json>
     Dateien/Sprachnachrichten steckt `view_once` zusätzlich im verschlüsselten Payload.
   - Padding wird als JSON-Wrapper `{"type":"padded_msg","payload":"..."}` mit
     alphanumerischem Filler am Ende bis 2048/1024-Byte-Grenze umgesetzt.
-- **Kein Firebase-Secret/`google-services.json`** im Repo: Push kompiliert, ist aber ohne
-  diese Datei nicht aktiv; Einstellungen zeigen „Push noch nicht eingerichtet“. Der
-  Worker-Code zum Versenden der FCM-Nachrichten fehlt im Repo und muss wie oben beschrieben
-  ergänzt werden.
+- **Firebase-Konfiguration** (`app/google-services.json`) ist lokal vorhanden und wird
+  nicht eingecheckt; im CI-Release wird sie über das Secret `GOOGLE_SERVICES_JSON` gesetzt.
+  Der Worker-Code zum Speichern der Tokens und Versenden der FCM-Nachrichten ist im
+  separaten Repo `arien-dev/SQUALL-Messenger` implementiert und deployt; `/api/push/fcm`
+  ist in Produktion aktiv (401 ohne Auth). Damit tatsächlich Pushes versendet werden, muss
+  im Cloudflare Worker noch das Secret `FIREBASE_SERVICE_ACCOUNT` gesetzt sein.
 - **Passkey-/Support-Endpunkte sind Annahmen**: Der Worker muss die oben beschriebenen
   Endpunkte und `assetlinks.json` bereitstellen. Ohne sie zeigen die UI-Aktionen klare
   Hinweise. Ein passwortloser Passkey-Login ist mit dem aktuellen serverseitigen
@@ -333,4 +348,6 @@ node tools/verify-kotlin-vectors.mjs <kotlin-output.json>
   über FCM-Benachrichtigung, das Offer wird nach dem Entsperren per `pending` nachgeholt.
 - **Nicht Teil der App**: Admin-Dashboard, Steganografie, Panik-Passwort, Dead-Man-Switch
   und Wasserzeichen.
-- **Web-App und Worker** wurden nicht verändert (im Repository nicht vorhanden).
+- **Web-App und Worker** liegen im separaten Repository `arien-dev/SQUALL-Messenger`; für
+  FCM-Push wurde der aktuelle Worker-Stand von dort deployt (inkl. Migration
+  `0006_fcm_tokens`).
