@@ -54,7 +54,7 @@ jobs:
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
 
-      - name: Decode release keystore (optional)
+      - name: Decode release keystore
         id: signing
         env:
           SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
@@ -65,15 +65,19 @@ jobs:
           if [ -n "$SIGNING_KEY_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$SIGNING_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
             chmod 600 "$RUNNER_TEMP/release.keystore"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
+            if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+              echo "::error::Signing secrets (SIGNING_KEY_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) are required to publish a signed release APK."
+              exit 1
+            fi
             echo "::warning::Signing secrets are not fully configured; building an unsigned release APK."
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build release APK
         env:
-          KEYSTORE_FILE: ${{ runner.temp }}/release.keystore
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
