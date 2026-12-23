@@ -82,6 +82,7 @@ sealed class MessagePayload {
         val groupName: String,
         val text: String,
         val sender: String,
+        val members: List<String> = emptyList(),
     ) : MessagePayload() {
         override fun encode(): String = buildJsonObject {
             put("type", "group_chat")
@@ -89,6 +90,39 @@ sealed class MessagePayload {
             put("groupName", groupName)
             put("text", text)
             put("sender", sender)
+            if (members.isNotEmpty()) {
+                put("members", buildJsonArray { members.forEach { add(JsonPrimitive(it)) } })
+            }
+        }.toString()
+    }
+
+    data class Event(
+        val title: String,
+        val date: String? = null,
+        val time: String? = null,
+        val location: String? = null,
+        val description: String? = null,
+    ) : MessagePayload() {
+        override fun encode(): String = buildJsonObject {
+            put("type", "event")
+            put("title", title)
+            put("date", date ?: "")
+            put("time", time ?: "")
+            put("location", location ?: "")
+            put("description", description ?: "")
+        }.toString()
+    }
+
+    data class CallEvent(
+        val callType: String,
+        val event: String,
+        val duration: Int = 0,
+    ) : MessagePayload() {
+        override fun encode(): String = buildJsonObject {
+            put("type", "call_event")
+            put("call_type", callType)
+            put("event", event)
+            put("duration", duration)
         }.toString()
     }
 
@@ -105,6 +139,7 @@ sealed class MessagePayload {
         val groupName: String? = null,
         val groupCall: Boolean? = null,
         val participants: List<String>? = null,
+        val members: List<String>? = null,
     ) : MessagePayload() {
         override fun encode(): String = buildJsonObject {
             put("type", "call-signal")
@@ -123,6 +158,9 @@ sealed class MessagePayload {
                 participants?.let { list ->
                     put("participants", buildJsonArray { list.forEach { add(JsonPrimitive(it)) } })
                 }
+                members?.let { list ->
+                    put("members", buildJsonArray { list.forEach { add(JsonPrimitive(it)) } })
+                }
             }
             put("data", data)
         }.toString()
@@ -140,6 +178,7 @@ data class ParsedCallData(
     val groupName: String? = null,
     val groupCall: Boolean? = null,
     val participants: List<String>? = null,
+    val members: List<String>? = null,
 )
 
 @Serializable
@@ -164,6 +203,13 @@ data class ParsedPayload(
     val event: String? = null,
     val recipient: String? = null,
     val data: ParsedCallData? = null,
+    val members: List<String>? = null,
+    val date: String? = null,
+    val time: String? = null,
+    val location: String? = null,
+    val description: String? = null,
+    val title: String? = null,
+    @SerialName("call_type") val callType: String? = null,
 )
 
 object PayloadParser {
@@ -184,7 +230,7 @@ object PayloadParser {
             if (type == null) {
                 return ParsedPayload(type = "text", text = plaintext)
             }
-            if (type !in setOf("file", "voice", "location", "group_chat", "call-signal")) {
+            if (type !in setOf("file", "voice", "location", "event", "group_chat", "call-signal", "call_event")) {
                 return ParsedPayload(type = "text", text = plaintext)
             }
             json.decodeFromJsonElement(ParsedPayload.serializer(), obj)
@@ -197,8 +243,10 @@ object PayloadParser {
         "file" -> payload.caption?.takeIf { it.isNotBlank() } ?: "[Datei]"
         "voice" -> "[Sprachnachricht]"
         "location" -> payload.label?.takeIf { it.isNotBlank() } ?: "[Standort]"
+        "event" -> payload.title?.takeIf { it.isNotBlank() } ?: "[Termin]"
         "group_chat" -> payload.text.orEmpty()
-        "call-signal" -> "[Anruf]"
+        "call-signal" -> ""
+        "call_event" -> if (payload.event == "missed") "[Verpasster Anruf]" else "[Anruf]"
         else -> payload.text.orEmpty()
     }
 }

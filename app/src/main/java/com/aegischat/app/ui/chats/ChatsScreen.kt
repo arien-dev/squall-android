@@ -79,6 +79,7 @@ fun ChatsScreen(
     onOpenSettings: () -> Unit,
     onOpenBurners: () -> Unit,
     onOpenQr: () -> Unit,
+    onOpenAdmin: () -> Unit,
     onLogout: () -> Unit,
 ) {
     val colors = SquallThemeTokens.colors
@@ -113,6 +114,37 @@ fun ChatsScreen(
     }
     val filteredGroups = remember(groups, query) {
         if (query.isBlank()) groups else groups.filter { it.name.lowercase().contains(query) }
+    }
+
+    val pendingShare = appState.pendingShareText
+    if (!pendingShare.isNullOrBlank()) {
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("In Chat teilen") },
+            text = {
+                Column {
+                    Text("Geteilter Text:", color = colors.secondary, fontSize = 12.sp)
+                    Text(pendingShare.take(300), color = colors.text, fontSize = 14.sp, modifier = Modifier.padding(bottom = 10.dp))
+                    Text("Chat auswählen (Text wird in das Eingabefeld übernommen):", color = colors.secondary, fontSize = 12.sp)
+                    LazyColumn(modifier = Modifier.heightIn(max = 220.dp)) {
+                        items(contacts, key = { it.number }) { contact ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().clickable { onOpenChat(contact.number, null) }.padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                SquallAvatar(name = contact.display, size = 36.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Column {
+                                    Text(contact.display, color = colors.text, fontSize = 15.sp)
+                                    Text(contact.number, color = colors.secondary, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { appViewModel.consumeSharedText() }) { Text("Abbrechen") } },
+        )
     }
 
     Box(Modifier.fillMaxSize().background(colors.page).safeDrawingPadding()) {
@@ -161,6 +193,13 @@ fun ChatsScreen(
                             leadingIcon = { Icon(Icons.Filled.QrCode, null) },
                             onClick = { menuOpen = false; onOpenQr() },
                         )
+                        if (appState.session?.profile?.isAdmin == true) {
+                            DropdownMenuItem(
+                                text = { Text("Admin-Dashboard") },
+                                leadingIcon = { Icon(Icons.Filled.Settings, null) },
+                                onClick = { menuOpen = false; onOpenAdmin() },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Alle Chats löschen", color = colors.danger) },
                             leadingIcon = { Icon(Icons.Filled.Delete, null, tint = colors.danger) },

@@ -8,8 +8,14 @@ import com.aegischat.app.data.api.ErrorMapper
 import com.aegischat.app.data.local.ChatEntity
 import com.aegischat.app.data.session.ChatMessage
 import com.aegischat.app.data.session.RealtimeUpdate
+import com.aegischat.app.domain.GeoResult
+import com.aegischat.app.domain.KeyVerificationState
+import com.aegischat.app.domain.LinkDetection
+import com.aegischat.app.domain.LinkPreview
 import com.aegischat.app.domain.LocalContact
+import com.aegischat.app.domain.Profile
 import com.aegischat.app.domain.RetentionMode
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -83,6 +89,12 @@ class ChatViewModel(
 
     val connected: StateFlow<Boolean> = container.realtime.connected
 
+    private val _verification = MutableStateFlow(KeyVerificationState.UNVERIFIED)
+    val verification: StateFlow<KeyVerificationState> = _verification
+
+    private val previewCache = ConcurrentHashMap<String, LinkPreview>()
+    private val geoCache = ConcurrentHashMap<String, List<GeoResult>>()
+
     private val _selectedSender = MutableStateFlow(
         settings.lastSenderNumber.value?.takeIf { repository.isOwnNumber(it) }
             ?: repository.session?.mainNumber
@@ -106,6 +118,7 @@ class ChatViewModel(
                 _keyReady.value = true
             }
             loadInitial()
+            refreshVerification()
         }
         viewModelScope.launch {
             while (true) {
@@ -289,10 +302,117 @@ class ChatViewModel(
 
     fun sendLocation(lat: Double, lon: Double, label: String?, address: String?) {
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                repository.sendLocation(peer, lat, lon, label, address, currentSender())
+            val result = if (groupId != null) {
+                // Groups only support text: send an OSM link summary.
+                val text = buildString {
+                    append("Standort: ").append(label?.takeIf { it.isNotBlank() } ?: address ?: "Mein Standort")
+                    if (!address.isNullOrBlank()) append("\n").append(address)
+                    append("\n").append(LinkDetection.osmUrl(lat, lon))
+                }
+                sendText(text, viewOnce = false)
+                Result.success(Unit)
+            } else {
+                withContext(Dispatchers.IO) {
+                    repository.sendLocation(peer, lat, lon, label, address, currentSender())
+                }
             }
             result.onFailure { _error.value = ErrorMapper.networkMessage(it) }
+        }
+    }
+
+    fun sendEvent(title: String, date: String?, time: String?, location: String?, description: String?) {
+        if (title.isBlank()) return
+        viewModelScope.launch {
+            val result = if (groupId != null) {
+                val text = buildString {
+                    append("Event: ").append(title.trim())
+                    val whenPart = listOfNotNull(date?.takeIf { it.isNotBlank() }, time?.takeIf { it.isNotBlank() }).joinToString(" ")
+                    if (whenPart.isNotBlank()) append("\n").append(whenPart)
+                    if (!location.isNullOrBlank()) append("\n").append(location.trim())
+                    if (!description.isNullOrBlank()) append("\n").append(description.trim())
+                }
+                sendText(text, viewOnce = false)
+                Result.success(Unit)
+            } else {
+                withContext(Dispatchers.IO) {
+                    repository.sendEvent(peer, title.trim(), date, time, location, description, currentSender())
+                }
+            }
+            result.onFailure { _error.value = ErrorMapper.networkMessage(it) }
+        }
+    }
+
+    suspend fun loadLinkPreview(url: String): LinkPreview? {
+        previewCache[url]?.let { return it }
+        return withContext(Dispatchers.IO) {
+            runCatching { container.api.linkPreview(url) }.getOrNull()?.also { previewCache[url] = it }
+        }
+    }
+
+    suspend fun geoSearch(query: String): List<GeoResult> {
+        val key = query.trim()
+        geoCache[key]?.let { return it }
+        return withContext(Dispatchers.IO) {
+            runCatching { container.api.geoSearch(key) }.getOrDefault(emptyList()).also { if (it.isNotEmpty()) geoCache[key] = it }
+        }
+    }
+
+    suspend fun geoReverse(lat: Double, lon: Double): GeoResult? = withContext(Dispatchers.IO) {
+        runCatching { container.api.geoReverse(lat, lon) }.getOrNull()
+    }
+
+    suspend fun resolveProfile(): Profile? = withContext(Dispatchers.IO) {
+        runCatching { repository.resolveProfile(peer) }.getOrNull()
+    }
+
+    fun refreshVerification(publicKeyOverride: String? = null) {
+        if (groupId != null) {
+            _verification.value = KeyVerificationState.UNAVAILABLE
+            return
+        }
+        val key = publicKeyOverride ?: contact.value?.publicKey
+        _verification.value = repository.verificationState(peer, key)
+    }
+
+    fun markVerified(publicKey: String, onUpdated: () -> Unit = {}) {
+        viewModelScope.launch {
+            val updated = withContext(Dispatchers.IO) { repository.markContactVerified(peer, publicKey) }
+            if (updated != null) {
+                withContext(Dispatchers.IO) { runCatching { container.vault.updateSession(updated) } }
+                refreshVerification(publicKey)
+                onUpdated()
+            }
+        }
+    }
+
+    fun unmarkVerified(onUpdated: () -> Unit = {}) {
+        viewModelScope.launch {
+            val updated = withContext(Dispatchers.IO) { repository.unmarkContactVerified(peer) }
+            if (updated != null) {
+                withContext(Dispatchers.IO) { runCatching { container.vault.updateSession(updated) } }
+                refreshVerification()
+                onUpdated()
+            }
+        }
+    }
+
+    fun ownPublicKey(): String = repository.session?.publicKey.orEmpty()
+
+    fun loadAllHistory(onDone: () -> Unit = {}) {
+        if (groupId != null) { onDone(); return }
+        viewModelScope.launch {
+            var pages = 0
+            while (pages < 12 && _hasMore.value) {
+                val before = nextBefore ?: break
+                val result = withContext(Dispatchers.IO) { runCatching { repository.loadConversation(peer, before) } }
+                if (result.isFailure) break
+                val (more, next) = result.getOrDefault(false to null)
+                _hasMore.value = more
+                nextBefore = next
+                pages++
+                if (next == null) break
+            }
+            onDone()
         }
     }
 

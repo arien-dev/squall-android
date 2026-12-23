@@ -17,6 +17,7 @@ import com.aegischat.app.domain.Group
 import com.aegischat.app.domain.MessagePayload
 import com.aegischat.app.domain.ParsedPayload
 import com.aegischat.app.service.CallForegroundService
+import com.aegischat.app.notifications.IncomingCallRinger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -88,6 +89,7 @@ data class GroupCallUiFlags(
     val speakerOn: Boolean = false,
     val videoEnabled: Boolean = false,
     val frontCamera: Boolean = true,
+    val voiceMaskEnabled: Boolean = false,
     val statusText: String? = null,
 )
 
@@ -135,6 +137,7 @@ class GroupCallManager(
     private val pendingOffers = LinkedHashMap<String, String>()
 
     private var factory: PeerConnectionFactory? = null
+    private var voiceMaskFactory: VoiceMaskFactory? = null
     private var eglBase: EglBase? = null
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
@@ -161,7 +164,8 @@ class GroupCallManager(
             repository.updates.collect { update ->
                 if (update is RealtimeUpdate.CallSignal) {
                     val data = update.payload.data
-                    if (update.payload.type == "call-signal" && data?.groupCall == true) {
+                    val isGroup = update.payload.type == "call-signal" && (data?.groupCall == true || !data?.groupId.isNullOrBlank())
+                    if (isGroup) {
                         handleSignal(update.payload)
                     }
                 }
@@ -242,6 +246,7 @@ class GroupCallManager(
                             groupName = gName,
                             groupCall = true,
                             participants = parts,
+                            members = parts,
                         ),
                     )
                 }
@@ -266,7 +271,7 @@ class GroupCallManager(
         val gId = data.groupId ?: callId
         val gName = data.groupName?.takeIf { it.isNotBlank() } ?: "Gruppe"
         val type = data.callType ?: "audio"
-        val parts = data.participants?.map { it.trim() }?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
+        val parts = (data.members ?: data.participants)?.map { it.trim() }?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
             ?: listOf(sender, session.mainNumber)
 
         when (payload.event) {
@@ -296,6 +301,15 @@ class GroupCallManager(
                             receivedAt = System.currentTimeMillis(),
                         )
                         startRinging()
+                        IncomingCallRinger.start(context)
+                        val notif = (context.applicationContext as? com.aegischat.app.SquallApp)?.container?.notifications
+                        val msgId = repository.lastCallOfferMessageId
+                        notif?.showIncomingCallNotification(msgId, sender, null, null)
+                        runCatching {
+                            context.startActivity(
+                                com.aegischat.app.ui.calls.CallActivity.intent(context, CallActivity.ACTION_OPEN, msgId, sender, null, null),
+                            )
+                        }
                         timeoutJob?.cancel()
                         timeoutJob = scope.launch {
                             delay(45_000)
@@ -435,6 +449,7 @@ class GroupCallManager(
                                     groupName = gName,
                                     groupCall = true,
                                     participants = parts,
+                                    members = parts,
                                 ),
                             )
                         }
@@ -450,6 +465,8 @@ class GroupCallManager(
     fun acceptIncoming() {
         val incoming = _state.value as? GroupCallState.Incoming ?: return
         stopRinging()
+        IncomingCallRinger.stop()
+        repository.lastCallOfferMessageId?.let { id -> scope.launch(Dispatchers.IO) { runCatching { repository.deleteCallSignalMessage(id) } } }
         timeoutJob?.cancel()
         timeoutJob = null
         val session = repository.session ?: return
@@ -518,6 +535,7 @@ class GroupCallManager(
                     current.callType,
                     reason = "declined",
                 )
+                IncomingCallRinger.stop()
             }
             is GroupCallState.Outgoing -> {
                 peers.keys.toList().forEach { sendSignal(it, "call-end", current.callId, reason = "hangup") }
@@ -550,6 +568,12 @@ class GroupCallManager(
         val enabled = !_flags.value.videoEnabled
         videoTrack?.setEnabled(enabled)
         _flags.value = _flags.value.copy(videoEnabled = enabled)
+    }
+
+    fun toggleVoiceMask() {
+        val enabled = !_flags.value.voiceMaskEnabled
+        voiceMaskFactory?.setEnabled(enabled)
+        _flags.value = _flags.value.copy(voiceMaskEnabled = enabled)
     }
 
     fun switchCamera() {
@@ -693,6 +717,7 @@ class GroupCallManager(
                         groupName = gName,
                         groupCall = true,
                         participants = parts,
+                        members = parts,
                     ),
                 )
             }
@@ -712,10 +737,13 @@ class GroupCallManager(
         _eglContext.value = egl.eglBaseContext
         val encoder = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
         val decoder = DefaultVideoDecoderFactory(egl.eglBaseContext)
-        val created = PeerConnectionFactory.builder()
+        val maskFactory = VoiceMaskFactory(context)
+        maskFactory.setEnabled(_flags.value.voiceMaskEnabled)
+        voiceMaskFactory = maskFactory
+        val builder = PeerConnectionFactory.builder()
             .setVideoEncoderFactory(encoder)
             .setVideoDecoderFactory(decoder)
-            .createPeerConnectionFactory()
+        val created = maskFactory.applyTo(builder).createPeerConnectionFactory()
         factory = created
         return created
     }
@@ -861,6 +889,7 @@ class GroupCallManager(
         elapsedJob?.cancel()
         elapsedJob = null
         stopRinging()
+        IncomingCallRinger.stop()
         stopForeground()
         releaseAudioFocus()
         peers.keys.toList().forEach { removePeer(it) }
@@ -893,6 +922,8 @@ class GroupCallManager(
 
     fun release() {
         cleanup()
+        runCatching { voiceMaskFactory?.release() }
+        voiceMaskFactory = null
         runCatching { factory?.dispose() }
         factory = null
         runCatching { eglBase?.release() }

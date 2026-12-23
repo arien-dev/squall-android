@@ -429,12 +429,17 @@ class ApiClient(
 
     // ------------------------------------------------------------ push
 
-    fun registerPushToken(token: String) {
+    /** Registers the FCM token. Returns the server's fcmConfigured flag, or null if absent. */
+    fun registerPushToken(token: String): Boolean? {
         val body = buildJsonObject {
             put("token", token)
             put("platform", "android")
         }
-        request("POST", "/api/push/fcm", body = jsonBody(body)).use { }
+        request("POST", "/api/push/fcm", body = jsonBody(body)).use { response ->
+            val obj = runCatching { json.parseToJsonElement(response.bodyString()) as? JsonObject }.getOrNull()
+            val flag = obj?.get("fcmConfigured") as? JsonPrimitive
+            return flag?.contentOrNull?.toBooleanStrictOrNull()
+        }
     }
 
     fun deletePushToken(token: String) {
@@ -471,36 +476,61 @@ class ApiClient(
      * Assumed worker contract (see README): remote WebAuthn begin endpoints that return public-key
      * credential request options, and verify endpoints that return the same AuthResponse as /login.
      */
-    fun passkeyLoginOptions(identifier: String): JsonObject {
+    data class PasskeyFlow(val flowId: String, val options: JsonObject)
+
+    fun passkeyLoginOptions(identifier: String): PasskeyFlow {
         val body = buildJsonObject {
             if (identifier.isNotBlank()) put("identifier", identifier)
         }
-        return request("POST", "/api/auth/passkey/login/options", body = jsonBody(body), auth = false).use { response ->
-            val obj = runCatching { json.parseToJsonElement(response.bodyString()).jsonObject }.getOrNull()
+        return request("POST", "/api/passkeys/login/options", body = jsonBody(body), auth = false).use { response ->
+            val root = runCatching { json.parseToJsonElement(response.bodyString()).jsonObject }.getOrNull()
                 ?: throw ApiException("Unerwartete Antwort vom Server.")
-            unwrapWebAuthnOptions(obj)
+            val flowId = root["flowId"]?.jsonPrimitive?.contentOrNull
+                ?: throw ApiException("Unerwartete Antwort vom Server.")
+            val options = unwrapWebAuthnOptions(root)
+            PasskeyFlow(flowId, options)
         }
     }
 
-    fun passkeyLoginVerify(identifier: String, credential: JsonObject): AuthResponse {
-        val fields = credential.toMutableMap()
-        if (identifier.isNotBlank()) fields["identifier"] = JsonPrimitive(identifier)
-        return request("POST", "/api/auth/passkey/login/verify", body = jsonBody(JsonObject(fields)), auth = false).use { response ->
+    fun passkeyLoginVerify(flowId: String, response: JsonObject): AuthResponse {
+        val body = buildJsonObject {
+            put("flowId", flowId)
+            put("response", response)
+        }
+        return request("POST", "/api/passkeys/login/verify", body = jsonBody(body), auth = false).use { response ->
             parseAuthResponseText(response.bodyString())
         }
     }
 
-    fun passkeyRegisterOptions(): JsonObject {
-        val body = buildJsonObject { put("name", "SQUALL Android") }
-        return request("POST", "/api/auth/passkey/register/options", body = jsonBody(body)).use { response ->
-            val obj = runCatching { json.parseToJsonElement(response.bodyString()).jsonObject }.getOrNull()
+    fun passkeyRegisterOptions(): PasskeyFlow {
+        return request("POST", "/api/passkeys/register/options", body = jsonBody(buildJsonObject { })).use { response ->
+            val root = runCatching { json.parseToJsonElement(response.bodyString()).jsonObject }.getOrNull()
                 ?: throw ApiException("Unerwartete Antwort vom Server.")
-            unwrapWebAuthnOptions(obj)
+            val flowId = root["flowId"]?.jsonPrimitive?.contentOrNull
+                ?: throw ApiException("Unerwartete Antwort vom Server.")
+            PasskeyFlow(flowId, unwrapWebAuthnOptions(root))
         }
     }
 
-    fun passkeyRegisterVerify(credential: JsonObject) {
-        request("POST", "/api/auth/passkey/register/verify", body = jsonBody(credential)).use { }
+    fun passkeyRegisterVerify(flowId: String, response: JsonObject, name: String) {
+        val body = buildJsonObject {
+            put("flowId", flowId)
+            put("response", response)
+            put("name", name)
+        }
+        request("POST", "/api/passkeys/register/verify", body = jsonBody(body)).use { }
+    }
+
+    fun listPasskeys(): List<com.aegischat.app.domain.PasskeyInfo> {
+        return request("GET", "/api/passkeys").use { response ->
+            val element = runCatching { json.parseToJsonElement(response.bodyString()) }.getOrNull()
+            val objects = com.aegischat.app.domain.AdminParser.unwrapArray(element)
+            objects.mapNotNull { runCatching { json.decodeFromJsonElement(com.aegischat.app.domain.PasskeyInfo.serializer(), it) }.getOrNull() }
+        }
+    }
+
+    fun deletePasskey(id: String) {
+        request("DELETE", "/api/passkeys", query = mapOf("id" to id)).use { }
     }
 
     // ------------------------------------------------------------ support tickets
@@ -563,16 +593,125 @@ class ApiClient(
         }
     }
 
-    // ------------------------------------------------------------ account
+    // ------------------------------------------------------------ link preview & geo
 
-    // NOTE: src/worker.js is not present in this repository. These two endpoints are the
-    // conventional account endpoints; verify against the deployed worker before release.
-    fun deactivateAccount() {
-        request("POST", "/api/account/deactivate").use { }
+    fun linkPreview(url: String): com.aegischat.app.domain.LinkPreview {
+        return request("GET", "/api/link-preview", query = mapOf("url" to url)).use { response ->
+            json.decodeFromString(com.aegischat.app.domain.LinkPreview.serializer(), response.bodyString())
+        }
     }
 
-    fun deleteAccount() {
-        request("POST", "/api/account/delete").use { }
+    fun geoSearch(query: String): List<com.aegischat.app.domain.GeoResult> {
+        return request("GET", "/api/geo/search", query = mapOf("q" to query)).use { response ->
+            val el = runCatching { json.parseToJsonElement(response.bodyString()) }.getOrNull()
+            val arr = when (el) {
+                is JsonArray -> el
+                is JsonObject -> (el["results"] as? JsonArray) ?: JsonArray(emptyList())
+                else -> JsonArray(emptyList())
+            }
+            arr.mapNotNull { runCatching { json.decodeFromJsonElement(com.aegischat.app.domain.GeoResult.serializer(), it) }.getOrNull() }
+        }
+    }
+
+    fun geoReverse(lat: Double, lon: Double): com.aegischat.app.domain.GeoResult? {
+        return request("GET", "/api/geo/reverse", query = mapOf("lat" to lat.toString(), "lon" to lon.toString())).use { response ->
+            runCatching {
+                json.decodeFromString(com.aegischat.app.domain.GeoResult.serializer(), response.bodyString())
+            }.getOrNull()
+        }
+    }
+
+    // ------------------------------------------------------------ admin
+
+    fun adminStats(): com.aegischat.app.domain.AdminStats {
+        return request("GET", "/api/admin/stats").use { response ->
+            json.decodeFromString(com.aegischat.app.domain.AdminStats.serializer(), response.bodyString())
+        }
+    }
+
+    fun adminSettings(): List<com.aegischat.app.domain.AdminSetting> {
+        return request("GET", "/api/admin/settings").use { response ->
+            val el = com.aegischat.app.domain.AdminParser.parseArray(response.bodyString())
+            com.aegischat.app.domain.AdminParser.unwrapArray(el).mapNotNull { obj ->
+                runCatching { json.decodeFromJsonElement(com.aegischat.app.domain.AdminSetting.serializer(), obj) }.getOrNull()
+            }
+        }
+    }
+
+    fun updateAdminSetting(key: String, value: String) {
+        val body = buildJsonObject { put("key", key); put("value", value) }
+        request("POST", "/api/admin/settings", body = jsonBody(body)).use { }
+    }
+
+    fun adminUsers(): List<com.aegischat.app.domain.AdminUser> {
+        return request("GET", "/api/admin/users").use { response ->
+            val el = com.aegischat.app.domain.AdminParser.parseArray(response.bodyString())
+            com.aegischat.app.domain.AdminParser.unwrapArray(el).mapNotNull { obj ->
+                runCatching { json.decodeFromJsonElement(com.aegischat.app.domain.AdminUser.serializer(), obj) }.getOrNull()
+            }
+        }
+    }
+
+    fun toggleFreezeUser(userId: String, disabled: Boolean) {
+        val body = buildJsonObject { put("user_id", userId); put("is_disabled", disabled) }
+        request("POST", "/api/admin/users/toggle-freeze", body = jsonBody(body)).use { }
+    }
+
+    fun adminInvites(): List<com.aegischat.app.domain.AdminInvite> {
+        return request("GET", "/api/admin/invites").use { response ->
+            val el = com.aegischat.app.domain.AdminParser.parseArray(response.bodyString())
+            com.aegischat.app.domain.AdminParser.unwrapArray(el).mapNotNull { obj ->
+                runCatching { json.decodeFromJsonElement(com.aegischat.app.domain.AdminInvite.serializer(), obj) }.getOrNull()
+            }
+        }
+    }
+
+    fun createAdminInvite(maxUses: Int, code: String?): com.aegischat.app.domain.AdminInvite? {
+        val body = buildJsonObject {
+            put("max_uses", maxUses)
+            if (!code.isNullOrBlank()) put("code", code)
+        }
+        return request("POST", "/api/admin/invites", body = jsonBody(body)).use { response ->
+            val el = com.aegischat.app.domain.AdminParser.parseArray(response.bodyString())
+            com.aegischat.app.domain.AdminParser.unwrapArray(el).firstOrNull()?.let { obj ->
+                runCatching { json.decodeFromJsonElement(com.aegischat.app.domain.AdminInvite.serializer(), obj) }.getOrNull()
+            }
+        }
+    }
+
+    fun deleteAdminInvite(code: String) {
+        request("DELETE", "/api/admin/invites", query = mapOf("code" to code)).use { }
+    }
+
+    fun adminSupportTickets(): List<com.aegischat.app.domain.AdminSupportTicket> {
+        return request("GET", "/api/admin/support/tickets").use { response ->
+            val el = com.aegischat.app.domain.AdminParser.parseArray(response.bodyString())
+            com.aegischat.app.domain.AdminParser.unwrapArray(el).mapNotNull { obj ->
+                runCatching { json.decodeFromJsonElement(com.aegischat.app.domain.AdminSupportTicket.serializer(), obj) }.getOrNull()
+            }
+        }
+    }
+
+    fun updateAdminSupportTicket(ticketId: String?, userNumber: String?, status: String?, replyMessage: String?) {
+        val body = buildJsonObject {
+            if (!ticketId.isNullOrBlank()) put("ticket_id", ticketId)
+            if (!userNumber.isNullOrBlank()) put("user_number", userNumber)
+            if (!status.isNullOrBlank()) put("status", status)
+            if (!replyMessage.isNullOrBlank()) put("reply_message", replyMessage)
+        }
+        request("PATCH", "/api/admin/support/tickets", body = jsonBody(body)).use { }
+    }
+
+    // ------------------------------------------------------------ account
+
+    fun deactivateAccount(userId: String) {
+        val body = buildJsonObject { put("user_id", userId) }
+        request("POST", "/api/auth/deactivate", body = jsonBody(body)).use { }
+    }
+
+    fun deleteAccount(userId: String) {
+        val body = buildJsonObject { put("user_id", userId) }
+        request("POST", "/api/auth/delete-account", body = jsonBody(body)).use { }
     }
 
     private fun encodePath(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")

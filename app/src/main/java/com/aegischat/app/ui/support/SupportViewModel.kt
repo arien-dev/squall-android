@@ -57,16 +57,9 @@ class SupportViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun openTicket(ticket: SupportTicket) {
-        _state.value = _state.value.copy(selected = ticket, messages = emptyList(), messagesLoading = true, replyText = "")
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { runCatching { api.getSupportMessages(ticket.id) } }
-            result.onSuccess { messages ->
-                _state.value = _state.value.copy(messages = messages, messagesLoading = false)
-            }.onFailure { e ->
-                val (message, _) = mapError(e)
-                _state.value = _state.value.copy(messagesLoading = false, error = message)
-            }
-        }
+        // Ticket answers are delivered as E2EE direct messages from an admin account; there is no
+        // separate ticket message endpoint. The ticket detail only shows status and metadata.
+        _state.value = _state.value.copy(selected = ticket, messages = emptyList(), messagesLoading = false, replyText = "")
     }
 
     fun closeTicket() {
@@ -78,31 +71,7 @@ class SupportViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun sendReply() {
-        val s = _state.value
-        val ticket = s.selected ?: return
-        val text = s.replyText.trim()
-        if (text.isBlank() || s.sendingReply) return
-        _state.value = s.copy(sendingReply = true, error = null)
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val sent = api.sendSupportMessage(ticket.id, text)
-                    if (sent != null) listOf(sent) else emptyList()
-                }
-            }
-            result.onSuccess { sent ->
-                val current = _state.value
-                _state.value = current.copy(
-                    sendingReply = false,
-                    replyText = "",
-                    messages = if (sent.isNotEmpty() && sent.none { it.id.isNotBlank() && current.messages.any { m -> m.id == it.id } }) current.messages + sent else current.messages,
-                )
-                reloadMessages(ticket.id)
-            }.onFailure { e ->
-                val (message, _) = mapError(e)
-                _state.value = _state.value.copy(sendingReply = false, error = message)
-            }
-        }
+        _state.value = _state.value.copy(error = "Support-Antworten erscheinen als verschlüsselte Nachricht von SQUALL Support in deinen Chats. Bitte erstelle ein neues Ticket für weitere Anliegen.")
     }
 
     private fun reloadMessages(ticketId: String) {
@@ -127,6 +96,18 @@ class SupportViewModel(private val container: AppContainer) : ViewModel() {
         val msg = message.trim()
         if (subj.isBlank() || msg.isBlank()) {
             _state.value = s.copy(createError = "Bitte Betreff und Nachricht ausfüllen.")
+            return
+        }
+        if (subj.length > 120) {
+            _state.value = s.copy(createError = "Betreff darf maximal 120 Zeichen lang sein.")
+            return
+        }
+        if (msg.length > 5000) {
+            _state.value = s.copy(createError = "Nachricht darf maximal 5000 Zeichen lang sein.")
+            return
+        }
+        if (category.length > 40) {
+            _state.value = s.copy(createError = "Kategorie ist zu lang.")
             return
         }
         _state.value = s.copy(createBusy = true, createError = null)

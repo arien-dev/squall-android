@@ -36,10 +36,12 @@ class SessionVault(context: Context, private val keyStore: BiometricKeyStore = B
 
     fun hasBiometricWrap(): Boolean = readRecord()?.let { VaultCrypto.hasBiometricWrap(it) } ?: false
 
-    suspend fun createVault(passcode: String, session: SessionData): Boolean = withContext(Dispatchers.IO) {
+    fun hasAccountWrap(): Boolean = readRecord()?.let { VaultCrypto.hasAccountWrap(it) } ?: false
+
+    suspend fun createVault(passcode: String, session: SessionData, accountPassword: String? = null): Boolean = withContext(Dispatchers.IO) {
         try {
             val payload = json.encodeToString(SessionData.serializer(), session)
-            val created = VaultCrypto.create(payload, passcode)
+            val created = VaultCrypto.create(payload, passcode, accountPassword = accountPassword)
             writeRecord(created.record)
             dek = created.dek
             record = created.record
@@ -66,6 +68,35 @@ class SessionVault(context: Context, private val keyStore: BiometricKeyStore = B
         } catch (e: Exception) {
             UnlockResult.Error("Sitzung konnte nicht geladen werden.")
         }
+    }
+
+    /** Unlocks the vault with the account password wrap (third DEK wrap). */
+    suspend fun unlockWithAccountPassword(password: String): UnlockResult = withContext(Dispatchers.IO) {
+        val rec = readRecord() ?: return@withContext UnlockResult.NoVault
+        val unwrapped = VaultCrypto.unwrapWithAccountPassword(rec, password)
+            ?: return@withContext UnlockResult.WrongPasscode()
+        try {
+            val payload = VaultCrypto.decryptPayload(rec, unwrapped)
+            val session = json.decodeFromString(SessionData.serializer(), payload)
+            dek = unwrapped
+            record = rec
+            currentSession = session
+            UnlockResult.Success(session)
+        } catch (e: Exception) {
+            UnlockResult.Error("Sitzung konnte nicht geladen werden.")
+        }
+    }
+
+    /** Adds wrap 3 to an existing vault once the account password is known (e.g. password login). */
+    suspend fun ensureAccountWrap(password: String): Boolean = withContext(Dispatchers.IO) {
+        val rec = readRecord() ?: return@withContext false
+        if (VaultCrypto.hasAccountWrap(rec)) return@withContext true
+        val key = dek ?: return@withContext false
+        if (password.isBlank()) return@withContext false
+        val updated = VaultCrypto.withAccountWrap(rec, key, password)
+        writeRecord(updated)
+        record = updated
+        true
     }
 
     suspend fun changePasscode(oldPasscode: String, newPasscode: String): Boolean = withContext(Dispatchers.IO) {

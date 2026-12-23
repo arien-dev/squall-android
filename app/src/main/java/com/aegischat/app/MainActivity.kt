@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -51,6 +52,8 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.aegischat.app.domain.LockState
+import com.aegischat.app.ui.admin.AdminScreen
+import com.aegischat.app.ui.admin.AdminViewModel
 import com.aegischat.app.ui.auth.AuthScreenWrapperWithInvite
 import com.aegischat.app.ui.auth.AuthViewModel
 import com.aegischat.app.ui.calls.CallOverlay
@@ -65,6 +68,7 @@ import com.aegischat.app.ui.lock.BiometricHelper
 import com.aegischat.app.ui.lock.LockScreen
 import com.aegischat.app.ui.lock.LockViewModel
 import com.aegischat.app.ui.lock.PasscodeSetupScreen
+import com.aegischat.app.ui.onboarding.OnboardingScreen
 import com.aegischat.app.ui.settings.SettingsScreen
 import com.aegischat.app.ui.settings.SettingsViewModel
 import com.aegischat.app.ui.support.SupportScreen
@@ -82,6 +86,7 @@ class MainActivity : FragmentActivity() {
     private val authViewModel: AuthViewModel by viewModels { AuthViewModel.factory(container) }
     private val chatsViewModel: ChatsViewModel by viewModels { ChatsViewModel.factory(container) }
     private val settingsViewModel: SettingsViewModel by viewModels { SettingsViewModel.factory(container) }
+    private val adminViewModel: AdminViewModel by viewModels { AdminViewModel.factory(container) }
     private val lockViewModel: LockViewModel by viewModels {
         object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -94,7 +99,7 @@ class MainActivity : FragmentActivity() {
             if (appViewModel.state.value.lockState == LockState.Unlocked) {
                 container.repository.appInForeground = true
                 container.repository.reconnectRealtime()
-                container.repository.appInForeground = true
+                appViewModel.markActivity()
                 container.callManager.onResume()
                 val scope = CoroutineScope(Dispatchers.IO)
                 scope.launch {
@@ -112,11 +117,11 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
-        // TODO: Screenshot-/Aufnahmeschutz bei Bedarf wieder aktivieren (Import android.view.WindowManager ergänzen):
-        // window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        applyStealthFromSettings()
         ProcessLifecycleOwner.get().lifecycle.addObserver(lifecycleObserver)
-        handleNotificationIntent(intent)
+        handleIncomingIntent(intent)
         setContent {
             val theme by container.settings.theme.collectAsState()
             val dark = when (theme) {
@@ -131,26 +136,103 @@ class MainActivity : FragmentActivity() {
                     authViewModel = authViewModel,
                     chatsViewModel = chatsViewModel,
                     settingsViewModel = settingsViewModel,
+                    adminViewModel = adminViewModel,
                     lockViewModel = lockViewModel,
                 )
             }
         }
     }
 
+    private fun applyStealthFromSettings() {
+        val mode = container.settings.stealthMode.value
+        appViewModel.applyStealthMode(mode)
+        title = when (mode) {
+            "calculator" -> "Taschenrechner"
+            "notes" -> "Meine Notizen"
+            else -> "SQUALL"
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val mode = container.settings.stealthMode.value
+        title = when (mode) {
+            "calculator" -> "Taschenrechner"
+            "notes" -> "Meine Notizen"
+            else -> "SQUALL"
+        }
+        appViewModel.markActivity()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleNotificationIntent(intent)
+        handleIncomingIntent(intent)
     }
 
-    private fun handleNotificationIntent(intent: Intent?) {
-        val extras = intent?.extras ?: return
-        val type = extras.getString("type") ?: return
-        val chatNumber = extras.getString("chat_number")
-        val roomId = extras.getString("room_id")
-        val messageId = extras.getString("message_id")
-        if (chatNumber.isNullOrBlank() && roomId.isNullOrBlank() && type != "call") return
-        appViewModel.onNotificationTap(DeepLink(type, chatNumber, roomId, messageId))
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        if (action == Intent.ACTION_SEND) {
+            val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+            val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+            val combined = listOfNotNull(subject?.takeIf { it.isNotBlank() }, text?.takeIf { it.isNotBlank() })
+                .joinToString("\n")
+            appViewModel.onShareText(combined.takeIf { it.isNotBlank() })
+            intent.action = null
+            return
+        }
+        val extras = intent.extras
+        if (extras != null) {
+            val shortcut = extras.getString("squall_action")
+            if (!shortcut.isNullOrBlank()) {
+                val link = when (shortcut) {
+                    "settings" -> DeepLink("settings", null, null, null)
+                    "support" -> DeepLink("support", null, null, null)
+                    else -> DeepLink("new-chat", null, null, null)
+                }
+                appViewModel.onAppLink(link)
+                return
+            }
+            val type = extras.getString("type")
+            if (type != null) {
+                val chatNumber = extras.getString("chat_number")
+                val roomId = extras.getString("room_id")
+                val messageId = extras.getString("message_id")
+                if (!chatNumber.isNullOrBlank() || !roomId.isNullOrBlank() || type == "call" || type == "support") {
+                    appViewModel.onNotificationTap(DeepLink(type, chatNumber, roomId, messageId))
+                    return
+                }
+            }
+        }
+        val data: Uri = intent.data ?: return
+        parseUri(data, intent)?.let { appViewModel.onAppLink(it) }
+    }
+
+    private fun parseUri(uri: Uri, intent: Intent): DeepLink? {
+        val isHttps = uri.scheme == "https" && uri.host == "squall.arien-dev.de"
+        val isSquall = uri.scheme == "squall"
+        if (!isHttps && !isSquall) return null
+        val path = uri.path.orEmpty()
+        if (isHttps && path.startsWith("/admin")) return DeepLink("admin", null, null, null)
+        val chat = uri.getQueryParameter("chat") ?: uri.getQueryParameter("id")
+        if (!chat.isNullOrBlank()) return DeepLink("chat", chat, null, null)
+        val action = uri.getQueryParameter("action") ?: intent.getStringExtra("squall_action")
+        when (action) {
+            "settings" -> return DeepLink("settings", null, null, null)
+            "support" -> return DeepLink("support", null, null, null)
+            "new-chat" -> return DeepLink("new-chat", null, null, null)
+            "admin" -> return DeepLink("admin", null, null, null)
+        }
+        val shareText = uri.getQueryParameter("share_text")
+        val shareTitle = uri.getQueryParameter("share_title")
+        val shareUrl = uri.getQueryParameter("share_url")
+        if (!shareText.isNullOrBlank() || !shareTitle.isNullOrBlank() || !shareUrl.isNullOrBlank()) {
+            val combined = listOfNotNull(shareTitle, shareText, shareUrl).filter { it.isNotBlank() }.joinToString("\n")
+            if (combined.isNotBlank()) appViewModel.onShareText(combined)
+            return null
+        }
+        return null
     }
 
     override fun onDestroy() {
@@ -177,7 +259,6 @@ class MainActivity : FragmentActivity() {
     }
 }
 
-
 @Composable
 private fun AppRoot(
     activity: FragmentActivity,
@@ -185,11 +266,11 @@ private fun AppRoot(
     authViewModel: AuthViewModel,
     chatsViewModel: ChatsViewModel,
     settingsViewModel: SettingsViewModel,
+    adminViewModel: AdminViewModel,
     lockViewModel: LockViewModel,
 ) {
     val state by appViewModel.state.collectAsState()
     val colors = SquallThemeTokens.colors
-    val context = LocalContext.current
 
     LaunchedEffect(state.lockState) {
         when (state.lockState) {
@@ -233,12 +314,17 @@ private fun AppRoot(
             LockScreen(appViewModel, lockViewModel)
         }
         LockState.Unlocked -> {
-            UnlockedContent(
-                activity = activity,
-                appViewModel = appViewModel,
-                chatsViewModel = chatsViewModel,
-                settingsViewModel = settingsViewModel,
-            )
+            if (state.showOnboarding) {
+                OnboardingScreen(onDone = { appViewModel.completeOnboarding() })
+            } else {
+                UnlockedContent(
+                    activity = activity,
+                    appViewModel = appViewModel,
+                    chatsViewModel = chatsViewModel,
+                    settingsViewModel = settingsViewModel,
+                    adminViewModel = adminViewModel,
+                )
+            }
         }
         LockState.NeedsBiometricOffer -> {
             LockScreen(appViewModel, lockViewModel)
@@ -252,20 +338,26 @@ private fun UnlockedContent(
     appViewModel: AppViewModel,
     chatsViewModel: ChatsViewModel,
     settingsViewModel: SettingsViewModel,
+    adminViewModel: AdminViewModel,
 ) {
     val state by appViewModel.state.collectAsState()
     val container = appViewModel.container
     val context = LocalContext.current
     val navController = rememberNavController()
 
-    // Ask for notification permission once (only when Firebase is configured)
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted && container.settings.pushEnabled.value) {
-            container.appScope.launch { container.repository.registerPushToken(container.settings.fcmToken ?: return@launch) }
+            container.appScope.launch {
+                val fresh = runCatching { com.aegischat.app.notifications.PushTokenManager.fetchToken(context) }.getOrNull()
+                val token = fresh ?: container.settings.fcmToken ?: container.preUnlock.load().fcmToken ?: return@launch
+                container.settings.fcmToken = token
+                container.preUnlock.update { it.copy(fcmToken = token) }
+                runCatching { container.repository.registerPushToken(token) }
+            }
         }
     }
     LaunchedEffect(Unit) {
-        if (BuildConfig.HAS_FIREBASE && container.settings.pushEnabled.value && !container.settings.pushPromptShown) {
+        if (container.settings.pushEnabled.value && !container.settings.pushPromptShown) {
             container.settings.pushPromptShown = true
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -273,16 +365,12 @@ private fun UnlockedContent(
                 notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        if (BuildConfig.HAS_FIREBASE) {
-            runCatching {
-                FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
-                    if (!token.isNullOrBlank()) {
-                        container.settings.fcmToken = token
-                        container.appScope.launch {
-                            runCatching { container.repository.registerPushToken(token) }
-                        }
-                    }
-                }
+        if (BuildConfig.HAS_FIREBASE && container.settings.pushEnabled.value) {
+            container.appScope.launch {
+                val token = runCatching { com.aegischat.app.notifications.PushTokenManager.fetchToken(context) }.getOrNull() ?: return@launch
+                container.settings.fcmToken = token
+                container.preUnlock.update { it.copy(fcmToken = token) }
+                runCatching { container.repository.registerPushToken(token) }
             }
         }
         container.repository.appInForeground = true
@@ -290,15 +378,23 @@ private fun UnlockedContent(
 
     LaunchedEffect(state.deepLink) {
         val link = state.deepLink ?: return@LaunchedEffect
-        if (link.type == "call") {
-            appViewModel.consumeDeepLink()
-        } else {
-            val peer = link.chatNumber ?: link.roomId
-            if (!peer.isNullOrBlank()) {
-                val room = Uri.encode(link.roomId.orEmpty())
-                navController.navigate("chat/${Uri.encode(peer)}?roomId=$room")
+        when (link.type) {
+            "call" -> appViewModel.consumeDeepLink()
+            "settings" -> { navController.navigate("settings"); appViewModel.consumeDeepLink() }
+            "support" -> { navController.navigate("support"); appViewModel.consumeDeepLink() }
+            "admin" -> {
+                if (state.session?.profile?.isAdmin == true) navController.navigate("admin")
+                appViewModel.consumeDeepLink()
             }
-            appViewModel.consumeDeepLink()
+            "new-chat" -> { navController.popBackStack("chats", false); appViewModel.consumeDeepLink() }
+            else -> {
+                val peer = link.chatNumber ?: link.roomId
+                if (!peer.isNullOrBlank()) {
+                    val room = Uri.encode(link.roomId.orEmpty())
+                    navController.navigate("chat/${Uri.encode(peer)}?roomId=$room")
+                }
+                appViewModel.consumeDeepLink()
+            }
         }
     }
 
@@ -317,6 +413,7 @@ private fun UnlockedContent(
                     onOpenSettings = { navController.navigate("settings") },
                     onOpenBurners = { navController.navigate("burners") },
                     onOpenQr = { navController.navigate("qr") },
+                    onOpenAdmin = { navController.navigate("admin") },
                     onLogout = { appViewModel.logout() },
                 )
             }
@@ -328,16 +425,27 @@ private fun UnlockedContent(
                     onOpenBurners = { navController.navigate("burners") },
                     onOpenQr = { navController.navigate("qr") },
                     onOpenSupport = { navController.navigate("support") },
+                    onOpenAdmin = { navController.navigate("admin") },
                 )
             }
+            composable("admin") {
+                if (state.session?.profile?.isAdmin == true) {
+                    AdminScreen(
+                        viewModel = adminViewModel,
+                        onBack = { navController.popBackStack() },
+                        onOpenChat = { number ->
+                            navController.navigate("chat/${Uri.encode(number)}?roomId=")
+                        },
+                    )
+                } else {
+                    Box(Modifier.fillMaxSize().background(SquallThemeTokens.colors.page), contentAlignment = Alignment.Center) {
+                        Text("Kein Admin-Zugriff.", color = SquallThemeTokens.colors.danger)
+                    }
+                }
+            }
             composable("support") {
-                val supportViewModel: SupportViewModel = viewModel(
-                    factory = SupportViewModel.factory(container),
-                )
-                SupportScreen(
-                    viewModel = supportViewModel,
-                    onBack = { navController.popBackStack() },
-                )
+                val supportViewModel: SupportViewModel = viewModel(factory = SupportViewModel.factory(container))
+                SupportScreen(viewModel = supportViewModel, onBack = { navController.popBackStack() })
             }
             composable("burners") {
                 val session = state.session
@@ -361,10 +469,7 @@ private fun UnlockedContent(
                 route = "chat/{peer}?roomId={roomId}",
                 arguments = listOf(
                     navArgument("peer") { type = NavType.StringType },
-                    navArgument("roomId") {
-                        type = NavType.StringType
-                        defaultValue = ""
-                    },
+                    navArgument("roomId") { type = NavType.StringType; defaultValue = "" },
                 ),
             ) { entry ->
                 val peer = entry.arguments?.getString("peer").orEmpty()
@@ -384,10 +489,7 @@ private fun UnlockedContent(
                 route = "group/{groupId}?name={name}",
                 arguments = listOf(
                     navArgument("groupId") { type = NavType.StringType },
-                    navArgument("name") {
-                        type = NavType.StringType
-                        defaultValue = ""
-                    },
+                    navArgument("name") { type = NavType.StringType; defaultValue = "" },
                 ),
             ) { entry ->
                 val groupId = entry.arguments?.getString("groupId").orEmpty()
@@ -427,9 +529,7 @@ private fun UnlockedContent(
                                 cipher = cipher,
                                 onSuccess = { resultCipher ->
                                     appViewModel.setSuppressLock(false)
-                                    if (resultCipher != null) {
-                                        appViewModel.enableBiometricWithCipher(resultCipher)
-                                    }
+                                    if (resultCipher != null) appViewModel.enableBiometricWithCipher(resultCipher)
                                     appViewModel.dismissBiometricOffer()
                                 },
                                 onError = {
@@ -444,9 +544,7 @@ private fun UnlockedContent(
                         }
                     }) { Text("Aktivieren") }
                 },
-                dismissButton = {
-                    TextButton(onClick = { appViewModel.dismissBiometricOffer() }) { Text("Später") }
-                },
+                dismissButton = { TextButton(onClick = { appViewModel.dismissBiometricOffer() }) { Text("Später") } },
             )
         }
     }

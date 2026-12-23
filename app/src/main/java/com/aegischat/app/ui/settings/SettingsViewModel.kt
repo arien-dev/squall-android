@@ -28,6 +28,8 @@ data class SettingsUiState(
     val passkeyBusy: Boolean = false,
     val passkeyMessage: String? = null,
     val passkeyError: String? = null,
+    val passkeys: List<com.aegischat.app.domain.PasskeyInfo> = emptyList(),
+    val passkeysLoading: Boolean = false,
 )
 
 class SettingsViewModel(private val container: AppContainer) : ViewModel() {
@@ -83,22 +85,48 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         _state.value = _state.value.copy(passkeyBusy = true, passkeyMessage = null, passkeyError = null)
         viewModelScope.launch {
             try {
-                val options = container.api.passkeyRegisterOptions()
-                val registrationJson = PasskeyManager.createCredential(context, options.toString(), baseUrl)
+                val flow = container.api.passkeyRegisterOptions()
+                val registrationJson = PasskeyManager.createCredential(context, flow.options.toString(), baseUrl)
                 val credential = container.api.json.parseToJsonElement(registrationJson).jsonObject
-                container.api.passkeyRegisterVerify(credential)
+                container.api.passkeyRegisterVerify(flow.flowId, credential, "Dieses Android-Gerät")
                 _state.value = _state.value.copy(
                     passkeyBusy = false,
                     passkeyMessage = "Passkey wurde für dieses Konto hinzugefügt.",
                 )
+                loadPasskeys()
             } catch (e: Exception) {
                 val message = when {
                     e is PasskeyException -> e.message ?: "Passkey konnte nicht erstellt werden."
-                    e is ApiException && (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501) ->
-                        "Passkey-Registrierung ist auf dem Server noch nicht eingerichtet."
+                    e is ApiException && (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501 || e.statusCode == 400 || e.statusCode == 403) ->
+                        "Passkeys sind noch nicht freigeschaltet (assetlinks.json/Server-Konfiguration prüfen)."
                     else -> ErrorMapper.networkMessage(e)
                 }
                 _state.value = _state.value.copy(passkeyBusy = false, passkeyError = message)
+            }
+        }
+    }
+
+    fun loadPasskeys() {
+        if (_state.value.passkeysLoading) return
+        _state.value = _state.value.copy(passkeysLoading = true)
+        viewModelScope.launch {
+            val result = runCatching { kotlinx.coroutines.withContext(Dispatchers.IO) { container.api.listPasskeys() } }
+            result.onSuccess { list ->
+                _state.value = _state.value.copy(passkeysLoading = false, passkeys = list)
+            }.onFailure {
+                _state.value = _state.value.copy(passkeysLoading = false)
+            }
+        }
+    }
+
+    fun deletePasskey(id: String) {
+        viewModelScope.launch {
+            val result = runCatching { kotlinx.coroutines.withContext(Dispatchers.IO) { container.api.deletePasskey(id) } }
+            result.onSuccess {
+                _state.value = _state.value.copy(passkeyMessage = "Passkey entfernt.", passkeyError = null)
+                loadPasskeys()
+            }.onFailure { e ->
+                _state.value = _state.value.copy(passkeyError = ErrorMapper.networkMessage(e))
             }
         }
     }
