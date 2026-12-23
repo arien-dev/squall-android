@@ -16,6 +16,9 @@ data class SessionData(
     val readReceiptsEnabled: Boolean = true,
     val paddingEnabled: Boolean = false,
     val lastSenderNumber: String? = null,
+    val verifiedContacts: Map<String, com.aegischat.app.domain.VerifiedContact> = emptyMap(),
+    // Transient only: used to create the third (account-password) DEK wrap. Never serialized to disk.
+    @kotlinx.serialization.Transient val accountPassword: String? = null,
 ) {
     val mainNumber: String get() = user.mainNumber.ifBlank { profile.mainNumber ?: "" }
     val username: String get() = user.username.ifBlank { profile.username ?: "" }

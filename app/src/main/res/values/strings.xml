@@ -1,8 +1,16 @@
 <resources>
     <string name="app_name">SQUALL</string>
+    <string name="alias_calculator">Taschenrechner</string>
+    <string name="alias_notes">Meine Notizen</string>
     <string name="channel_messages_name">Nachrichten</string>
     <string name="channel_messages_desc">Neue Chat-Nachrichten</string>
-    <string name="channel_calls_name">Anrufe</string>
-    <string name="channel_calls_desc">Eingehende Anrufe</string>
+    <string name="channel_calls_name">Eingehende Anrufe</string>
+    <string name="channel_calls_desc">Eingehende Anrufe (Vollbild/Heads-up)</string>
+    <string name="channel_call_ui_name">Anruf aktiv</string>
+    <string name="channel_call_ui_desc">Laufende Anrufe mit Annehmen/Auflegen</string>
+    <string name="channel_call_service_name">Anrufdienst</string>
     <string name="call_running">Anruf läuft</string>
+    <string name="shortcut_new_chat">Neuer Chat</string>
+    <string name="shortcut_settings">Einstellungen</string>
+    <string name="shortcut_support">Support-Ticket</string>
 </resources>

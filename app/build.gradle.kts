@@ -126,6 +126,7 @@ dependencies {
 
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)
+    implementation(libs.androidx.work.runtime)
 
     implementation(libs.zxing.core)
     implementation(libs.zxing.android.embedded)

@@ -1,7 +1,11 @@
 package com.aegischat.app.ui.chat
 
 import android.Manifest
+import android.content.ContentValues
 import android.content.Context
+import android.provider.CalendarContract
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.LocationManager
@@ -40,6 +44,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -65,6 +71,10 @@ import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -105,7 +115,17 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import com.aegischat.app.AppViewModel
+import com.aegischat.app.data.crypto.CryptoEngine
 import com.aegischat.app.data.session.ChatMessage
+import com.aegischat.app.domain.GeoResult
+import com.aegischat.app.domain.KeyVerificationState
+import com.aegischat.app.domain.LinkDetection
+import com.aegischat.app.domain.LinkPreview
+import com.aegischat.app.domain.LocalContact
+import com.aegischat.app.domain.Profile
+import com.aegischat.app.domain.SecurityNumber
+import com.aegischat.app.domain.StegoCodec
+import com.aegischat.app.ui.theme.SquallTextField
 import com.aegischat.app.domain.Retention
 import com.aegischat.app.domain.RetentionMode
 import com.aegischat.app.ui.theme.SquallAvatar
@@ -154,10 +174,27 @@ fun ChatScreen(
     val burners by viewModel.burners.collectAsState()
     val selectedSender by viewModel.selectedSender.collectAsState()
     val appState by appViewModel.state.collectAsState()
+    val chatTheme by container.settings.chatTheme.collectAsState()
+    val chatFontSize by container.settings.chatFontSize.collectAsState()
+    val bubbleWidthPercent by container.settings.bubbleWidthPercent.collectAsState()
+    val bubbleColorPref by container.settings.bubbleColor.collectAsState()
+    val watermarkEnabled by container.settings.watermarkEnabled.collectAsState()
+    val ownBubble = com.aegischat.app.ui.theme.ChatVisuals.ownBubbleColor(chatTheme, colors.isDark, bubbleColorPref)
+    val ownBubbleText = com.aegischat.app.ui.theme.ChatVisuals.contrastTextColor(ownBubble)
+    val otherBubble = com.aegischat.app.ui.theme.ChatVisuals.otherBubbleColor(chatTheme, colors.isDark)
+    val bubbleMaxWidth = (290f * (bubbleWidthPercent.coerceIn(50, 88) / 65f)).coerceIn(180f, 420f).dp
 
     val isGroup = viewModel.groupId != null
     val title = if (isGroup) viewModel.groupName ?: "Gruppe" else contact?.display ?: chat?.peerName ?: viewModel.peer
-    val subtitle = if (isGroup) "Gruppe" else contact?.number ?: viewModel.peer
+    val verification by viewModel.verification.collectAsState()
+    val subtitle = if (isGroup) "Gruppe" else {
+        val number = contact?.number ?: viewModel.peer
+        when (verification) {
+            KeyVerificationState.VERIFIED -> "Verifiziert · $number"
+            KeyVerificationState.CHANGED -> "Schlüssel geändert! · $number"
+            else -> number
+        }
+    }
     val avatarUrl = if (isGroup) null else contact?.avatarUrl
 
     var input by remember { mutableStateOf("") }
@@ -178,7 +215,37 @@ fun ChatScreen(
     var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var recordFile by remember { mutableStateOf<File?>(null) }
     var permissionMessage by remember { mutableStateOf<String?>(null) }
+    var stegoEnabled by remember { mutableStateOf(false) }
+    var stegoText by remember { mutableStateOf("") }
+    var stegoFoundText by remember { mutableStateOf<String?>(null) }
+    var watermarkTick by remember { mutableStateOf(System.currentTimeMillis()) }
+    var showLocationDialog by remember { mutableStateOf(false) }
+    var showEventDialog by remember { mutableStateOf(false) }
+    var showContactCard by remember { mutableStateOf(false) }
+    var showSecurityNumber by remember { mutableStateOf(false) }
+    var contactProfile by remember { mutableStateOf<Profile?>(null) }
+    LaunchedEffect(contact?.publicKey) { viewModel.refreshVerification() }
+    LaunchedEffect(showContactCard) {
+        if (showContactCard) {
+            val p = viewModel.resolveProfile()
+            contactProfile = p
+            if (p?.publicKey != null && p.publicKey != contact?.publicKey) viewModel.refreshVerification(p.publicKey)
+        }
+    }
     val revealed = remember { mutableStateMapOf<String, Boolean>() }
+    LaunchedEffect(appState.pendingShareText) {
+        val shared = appState.pendingShareText
+        if (!shared.isNullOrBlank()) {
+            input = shared
+            appViewModel.consumeSharedText()
+        }
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(15_000)
+            watermarkTick = System.currentTimeMillis()
+        }
+    }
     val listState = rememberLazyListState()
     val imeVisible = WindowInsets.isImeVisible
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -236,7 +303,15 @@ fun ChatScreen(
                     ?: lm?.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
             } catch (e: SecurityException) { null }
             if (loc != null) {
-                viewModel.sendLocation(loc.latitude, loc.longitude, "Mein Standort", null)
+                scope.launch {
+                    val geo = viewModel.geoReverse(loc.latitude, loc.longitude)
+                    viewModel.sendLocation(
+                        loc.latitude,
+                        loc.longitude,
+                        geo?.name?.takeIf { it.isNotBlank() } ?: "Mein Standort",
+                        geo?.displayName,
+                    )
+                }
             } else {
                 permissionMessage = "Standort ist aktuell nicht verfügbar."
             }
@@ -251,7 +326,35 @@ fun ChatScreen(
             scope.launch {
                 val data = readFile(context, uri)
                 if (data != null) {
-                    viewModel.sendFile(data.bytes, data.name, data.mime.ifBlank { "image/*" }, null, viewOnce)
+                    if (stegoEnabled && stegoText.isNotBlank() && !isGroup) {
+                        val key = withContext(Dispatchers.IO) { runCatching { container.repository.ensureSharedKey(viewModel.peer) }.getOrNull() }
+                        val envelope = key?.let { runCatching { CryptoEngine.encryptPayload(stegoText, it) }.getOrNull() }
+                        val bitmap = envelope?.let { runCatching { BitmapFactory.decodeByteArray(data.bytes, 0, data.bytes.size) }.getOrNull() }
+                        val out = if (bitmap != null && envelope != null) {
+                            val pixels = IntArray(bitmap.width * bitmap.height)
+                            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                            val encoded = StegoCodec.encode(pixels, envelope)
+                            if (encoded == null) {
+                                permissionMessage = "Das gewählte Bild ist zu klein für diese Geheimbotschaft."
+                                null
+                            } else {
+                                val outBmp = Bitmap.createBitmap(encoded, bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+                                val baos = java.io.ByteArrayOutputStream()
+                                outBmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                                baos.toByteArray() to "stego-${data.name.substringBeforeLast('.')}.png"
+                            }
+                        } else {
+                            permissionMessage = "Bild konnte für die Geheimbotschaft nicht vorbereitet werden."
+                            null
+                        }
+                        if (out != null) {
+                            viewModel.sendFile(out.first, out.second, "image/png", null, viewOnce)
+                            stegoEnabled = false
+                            stegoText = ""
+                        }
+                    } else {
+                        viewModel.sendFile(data.bytes, data.name, data.mime.ifBlank { "image/*" }, null, viewOnce)
+                    }
                 } else permissionMessage = "Bild konnte nicht gelesen werden."
             }
         }
@@ -331,17 +434,29 @@ fun ChatScreen(
                 IconButton(onClick = onBack) {
                     Icon(Icons.Filled.ArrowBack, contentDescription = "Zurück", tint = colors.text)
                 }
-                SquallAvatar(name = title, size = 40.dp, avatarUrl = avatarUrl, online = connected && !isGroup)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(title, color = colors.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        if (typing) "schreibt …" else subtitle,
-                        color = if (typing) colors.accent else colors.secondary,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                Row(
+                    modifier = Modifier.weight(1f).clickable(enabled = !isGroup) {
+                        showContactCard = true
+                    },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SquallAvatar(name = title, size = 40.dp, avatarUrl = avatarUrl, online = connected && !isGroup)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(title, color = colors.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            if (typing) "schreibt …" else subtitle,
+                            color = when {
+                                typing -> colors.accent
+                                verification == KeyVerificationState.CHANGED -> colors.danger
+                                verification == KeyVerificationState.VERIFIED -> Color(0xFF34C759)
+                                else -> colors.secondary
+                            },
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 IconButton(onClick = {
                     pendingCallType = "audio"
@@ -377,6 +492,16 @@ fun ChatScreen(
                                 text = { Text("Aufbewahrung: ${Retention.modeLabel(RetentionMode.fromWire(chat?.retentionMode), chat?.retentionSeconds)}") },
                                 leadingIcon = { Icon(Icons.Filled.Lock, null) },
                                 onClick = { showMenu = false; showRetention = true },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Kontaktkarte") },
+                                leadingIcon = { Icon(Icons.Filled.Person, null) },
+                                onClick = { showMenu = false; showContactCard = true },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Sicherheitsnummer") },
+                                leadingIcon = { Icon(Icons.Filled.CheckCircle, null) },
+                                onClick = { showMenu = false; showSecurityNumber = true },
                             )
                             DropdownMenuItem(
                                 text = { Text("Kontakt umbenennen") },
@@ -451,11 +576,33 @@ fun ChatScreen(
                                 message = msg,
                                 viewModel = viewModel,
                                 revealed = isRevealed,
+                                ownBubble = ownBubble,
+                                ownBubbleText = ownBubbleText,
+                                otherBubble = otherBubble,
+                                textSize = chatFontSize,
+                                maxWidth = bubbleMaxWidth,
                                 onReveal = { revealed[msg.id] = true },
                                 onConsumeViewOnce = { viewModel.consumeViewOnce(msg) },
                                 onOpenImage = { bytes, viewOnceMsg ->
-                                    showFullscreen = bytes
-                                    fullscreenViewOnce = viewOnceMsg
+                                    // Try LSB steganography decode before showing the image normally.
+                                    scope.launch {
+                                        val hidden = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                                val pixels = IntArray(bmp.width * bmp.height)
+                                                bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                                                val envelope = StegoCodec.decode(pixels)
+                                                if (envelope != null) {
+                                                    val key = container.repository.cachedKey(viewModel.peer)
+                                                        ?: runCatching { container.repository.ensureSharedKey(viewModel.peer) }.getOrNull()
+                                                    key?.let { CryptoEngine.decryptPayloadOrNull(envelope, it) }
+                                                } else null
+                                            }.getOrNull()
+                                        }
+                                        if (!hidden.isNullOrBlank()) stegoFoundText = hidden
+                                        showFullscreen = bytes
+                                        fullscreenViewOnce = viewOnceMsg
+                                    }
                                 },
                                 onDelete = { viewModel.deleteMessage(msg.id) },
                             )
@@ -615,6 +762,24 @@ fun ChatScreen(
                 }
             }
         }
+        // Dezentrales Wasserzeichen üüber den Chat-Viewport (nicht interaktiv).
+        if (watermarkEnabled) {
+            val user = appState.session
+            val stamp = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.GERMAN).format(Date(watermarkTick))
+            val text = "SQUALL • ${user?.username ?: ""} (ID: ${user?.mainNumber ?: ""}) • $stamp • VERTRAULICH"
+            Column(
+                modifier = Modifier.fillMaxSize().padding(top = 64.dp, bottom = 70.dp, start = 8.dp, end = 8.dp),
+                verticalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                repeat(4) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        repeat(3) {
+                            Text(text, color = colors.text.copy(alpha = 0.07f), fontSize = 9.sp, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // ---------------- Attachment sheet
@@ -638,6 +803,23 @@ fun ChatScreen(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
                 )
+                if (!isGroup) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Versteckte Nachricht im Bild", color = colors.text, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                        androidx.compose.material3.Switch(checked = stegoEnabled, onCheckedChange = { stegoEnabled = it; if (!it) stegoText = "" })
+                    }
+                    if (stegoEnabled) {
+                        SquallTextField(
+                            value = stegoText,
+                            onValueChange = { stegoText = it },
+                            label = "Geheimbotschaft (E2EE im Bild)",
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                        )
+                    }
+                }
                 SheetItem(Icons.Filled.Photo, "Bild") {
                     showAttachment = false
                     appViewModel.setSuppressLock(true)
@@ -650,13 +832,87 @@ fun ChatScreen(
                 }
                 SheetItem(Icons.Filled.LocationOn, "Standort") {
                     showAttachment = false
-                    appViewModel.setSuppressLock(true)
-                    locationPermissionLauncher.launch(
-                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
-                    )
+                    showLocationDialog = true
+                }
+                SheetItem(Icons.Filled.DateRange, "Event") {
+                    showAttachment = false
+                    showEventDialog = true
                 }
             }
         }
+    }
+
+    if (showLocationDialog) {
+        LocationDialog(
+            viewModel = viewModel,
+            onDismiss = { showLocationDialog = false },
+            onPick = { lat, lon, label, address ->
+                viewModel.sendLocation(lat, lon, label, address)
+                showLocationDialog = false
+            },
+            onRequestMyLocation = {
+                appViewModel.setSuppressLock(true)
+                locationPermissionLauncher.launch(
+                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                )
+                showLocationDialog = false
+            },
+        )
+    }
+
+    if (showEventDialog) {
+        EventDialog(
+            onDismiss = { showEventDialog = false },
+            onSend = { title, date, time, loc, desc ->
+                viewModel.sendEvent(title, date, time, loc, desc)
+                showEventDialog = false
+            },
+        )
+    }
+
+    if (showContactCard) {
+        ContactCardDialog(
+            contact = contact,
+            profile = contactProfile,
+            verification = verification,
+            messages = messages,
+            hasMore = hasMore,
+            loadingOlder = loadingOlder,
+            viewModel = viewModel,
+            onLoadAll = { viewModel.loadAllHistory() },
+            onCall = {
+                pendingCallType = "audio"
+                pendingGroupCall = false
+                appViewModel.setSuppressLock(true)
+                callPermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            },
+            onRename = {
+                showContactCard = false
+                renameValue = contact?.nickname.orEmpty()
+                showRename = true
+            },
+            onSecurityNumber = {
+                showContactCard = false
+                showSecurityNumber = true
+            },
+            onDelete = {
+                showContactCard = false
+                viewModel.deleteContact(onDone = onDeleted)
+            },
+            onDismiss = { showContactCard = false },
+        )
+    }
+
+    if (showSecurityNumber) {
+        SecurityNumberDialog(
+            peerNumber = contact?.number ?: viewModel.peer,
+            localPublicKey = viewModel.ownPublicKey(),
+            peerPublicKey = contact?.publicKey.orEmpty(),
+            verification = verification,
+            onMarkVerified = { viewModel.markVerified(contact?.publicKey.orEmpty()) },
+            onUnmark = { viewModel.unmarkVerified() },
+            onDismiss = { showSecurityNumber = false },
+        )
     }
 
     if (showRetention) {
@@ -705,6 +961,15 @@ fun ChatScreen(
                 }) { Text("Löschen", color = colors.danger) }
             },
             dismissButton = { TextButton(onClick = { showDeleteConfirm = false }) { Text("Abbrechen") } },
+        )
+    }
+
+    if (stegoFoundText != null) {
+        AlertDialog(
+            onDismissRequest = { stegoFoundText = null },
+            title = { Text("Versteckte Nachricht gefunden") },
+            text = { Text(stegoFoundText ?: "") },
+            confirmButton = { TextButton(onClick = { stegoFoundText = null }) { Text("OK") } },
         )
     }
 
@@ -776,17 +1041,23 @@ private fun MessageBubble(
     message: ChatMessage,
     viewModel: ChatViewModel,
     revealed: Boolean,
+    ownBubble: Color,
+    ownBubbleText: Color,
+    otherBubble: Color,
+    textSize: Float,
+    maxWidth: androidx.compose.ui.unit.Dp,
     onReveal: () -> Unit,
     onConsumeViewOnce: () -> Unit,
     onOpenImage: (ByteArray, ChatMessage?) -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = SquallThemeTokens.colors
+    val mapContext = LocalContext.current
     val own = message.fromMe
     var menu by remember { mutableStateOf(false) }
-    val bubbleColor = if (own) colors.accentFill else colors.otherBubble
-    val textColor = if (own) Color.White else colors.text
-    val secondaryColor = if (own) Color.White.copy(alpha = 0.75f) else colors.secondary
+    val bubbleColor = if (own) ownBubble else otherBubble
+    val textColor = if (own) ownBubbleText else colors.text
+    val secondaryColor = if (own) ownBubbleText.copy(alpha = 0.75f) else colors.secondary
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -795,7 +1066,7 @@ private fun MessageBubble(
         Box {
             Column(
                 modifier = Modifier
-                    .widthIn(max = 290.dp)
+                    .widthIn(max = maxWidth)
                     .clip(RoundedCornerShape(18.dp))
                     .background(bubbleColor)
                     .combinedClickable(
@@ -805,7 +1076,7 @@ private fun MessageBubble(
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 if (message.failed) {
-                    Text("Nachricht konnte nicht entschlüsselt werden", color = textColor, fontSize = 15.sp)
+                    Text("Nachricht konnte nicht entschlüsselt werden", color = textColor, fontSize = textSize.sp)
                 } else if (message.viewOnce && !revealed) {
                     Row(
                         modifier = Modifier.clickable { onReveal() }.padding(vertical = 6.dp),
@@ -824,7 +1095,13 @@ private fun MessageBubble(
                             Text("[Anruf]", color = textColor, fontSize = 14.sp)
                         }
                     } else if (payload == null) {
-                        Text(message.plaintext.orEmpty(), color = textColor, fontSize = 16.sp)
+                        PlainTextWithCards(
+                            text = message.plaintext.orEmpty(),
+                            viewModel = viewModel,
+                            textColor = textColor,
+                            secondaryColor = secondaryColor,
+                            fontSize = textSize,
+                        )
                     } else when (payload.type) {
                         "file" -> {
                             val isImage = payload.mimeType?.startsWith("image/") == true
@@ -890,13 +1167,37 @@ private fun MessageBubble(
                                 color = secondaryColor,
                                 fontSize = 12.sp,
                             )
+                            Text(
+                                "In Karten öffnen",
+                                color = Color(0xFF64D2FF),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .padding(top = 4.dp)
+                                    .clickable { openMaps(mapContext, payload.lat ?: 0.0, payload.lon ?: 0.0, label) },
+                            )
+                        }
+                        "event" -> {
+                            EventBubble(payload, textColor, secondaryColor)
                         }
                         "group_chat" -> {
                             Text(payload.sender ?: "", color = secondaryColor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                            Text(payload.text.orEmpty(), color = textColor, fontSize = 16.sp)
+                            PlainTextWithCards(
+                                text = payload.text.orEmpty(),
+                                viewModel = viewModel,
+                                textColor = textColor,
+                                secondaryColor = secondaryColor,
+                                fontSize = 16f,
+                            )
                         }
                         else -> {
-                            Text(payload.text ?: message.plaintext.orEmpty(), color = textColor, fontSize = 16.sp)
+                            PlainTextWithCards(
+                                text = payload.text ?: message.plaintext.orEmpty(),
+                                viewModel = viewModel,
+                                textColor = textColor,
+                                secondaryColor = secondaryColor,
+                                fontSize = textSize,
+                            )
                         }
                     }
                 }
@@ -1200,4 +1501,565 @@ private fun openFile(context: Context, file: File, mime: String) {
     } catch (e: Exception) {
         // no viewer available
     }
+}
+
+private fun openUrl(context: Context, url: String) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    } catch (e: Exception) {
+        // no browser available
+    }
+}
+
+private fun openMaps(context: Context, lat: Double, lon: Double, label: String?) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(LinkDetection.mapsIntentUri(lat, lon, label))))
+    } catch (e: Exception) {
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(LinkDetection.osmUrl(lat, lon)))) }
+    }
+}
+
+private fun openCalendar(context: Context, title: String, date: String?, time: String?, location: String?, description: String?) {
+    runCatching {
+        val datePart = date?.takeIf { it.isNotBlank() }
+        val timePart = time?.takeIf { it.isNotBlank() } ?: "09:00"
+        val start = if (datePart != null) {
+            runCatching { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.GERMAN).parse("$datePart $timePart")?.time }.getOrNull()
+        } else null
+        val startMs = start ?: System.currentTimeMillis()
+        val intent = Intent(Intent.ACTION_INSERT).apply {
+            data = CalendarContract.Events.CONTENT_URI
+            putExtra(CalendarContract.Events.TITLE, title)
+            putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMs)
+            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, startMs + 60 * 60 * 1000L)
+            if (!location.isNullOrBlank()) putExtra(CalendarContract.Events.EVENT_LOCATION, location)
+            if (!description.isNullOrBlank()) putExtra(CalendarContract.Events.DESCRIPTION, description)
+        }
+        context.startActivity(intent)
+    }
+}
+
+@Composable
+private fun PlainTextWithCards(
+    text: String,
+    viewModel: ChatViewModel,
+    textColor: Color,
+    secondaryColor: Color,
+    fontSize: Float,
+) {
+    val url = remember(text) { LinkDetection.firstUrl(text) }
+    val mapCoords = remember(url) { LinkDetection.mapCoordinates(url) }
+    val candidate = remember(text, url) { if (url == null) LinkDetection.geoCandidate(text) else null }
+    val preview by produceState<LinkPreview?>(initialValue = null, url) {
+        if (url != null && mapCoords == null) value = viewModel.loadLinkPreview(url)
+    }
+    val geo by produceState<GeoResult?>(initialValue = null, candidate) {
+        if (candidate != null) value = viewModel.geoSearch(candidate).firstOrNull()
+    }
+    Column {
+        Text(text, color = textColor, fontSize = fontSize.sp)
+        if (mapCoords != null) {
+            MapCard(lat = mapCoords.lat, lon = mapCoords.lon, label = null, textColor = textColor, secondaryColor = secondaryColor)
+        } else {
+            preview?.let { p ->
+                LinkPreviewCard(preview = p, textColor = textColor, secondaryColor = secondaryColor)
+            }
+            if (preview == null && mapCoords == null && geo != null) {
+                MapCard(
+                    lat = geo!!.lat,
+                    lon = geo!!.lon,
+                    label = geo?.name?.takeIf { it.isNotBlank() } ?: geo?.displayName,
+                    textColor = textColor,
+                    secondaryColor = secondaryColor,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LinkPreviewCard(preview: LinkPreview, textColor: Color, secondaryColor: Color) {
+    val context = LocalContext.current
+    val target = preview.finalUrl?.takeIf { it.isNotBlank() } ?: preview.url
+    if (target.isBlank()) return
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = secondaryColor.copy(alpha = 0.12f),
+        modifier = Modifier
+            .padding(top = 6.dp)
+            .fillMaxWidth()
+            .clickable { openUrl(context, target) },
+    ) {
+        Column {
+            val image = preview.image
+            if (!image.isNullOrBlank()) {
+                AsyncImage(
+                    model = image,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxWidth().height(110.dp).clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp)),
+                )
+            }
+            Column(Modifier.padding(8.dp)) {
+                Text(
+                    preview.siteName?.takeIf { it.isNotBlank() } ?: preview.title?.takeIf { it.isNotBlank() } ?: "Link",
+                    color = secondaryColor,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!preview.title.isNullOrBlank()) {
+                    Text(preview.title ?: "", color = textColor, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                if (!preview.description.isNullOrBlank()) {
+                    Text(preview.description ?: "", color = secondaryColor, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                Text(target, color = secondaryColor, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MapCard(lat: Double, lon: Double, label: String?, textColor: Color, secondaryColor: Color) {
+    val context = LocalContext.current
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = secondaryColor.copy(alpha = 0.12f),
+        modifier = Modifier
+            .padding(top = 6.dp)
+            .fillMaxWidth()
+            .clickable { openMaps(context, lat, lon, label) },
+    ) {
+        Column(Modifier.padding(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.LocationOn, contentDescription = null, tint = textColor, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(label?.takeIf { it.isNotBlank() } ?: "Karte", color = textColor, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(String.format(Locale.GERMAN, "%.5f, %.5f", lat, lon), color = secondaryColor, fontSize = 12.sp)
+            Text("In Karten öffnen", color = secondaryColor, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+@Composable
+private fun EventBubble(payload: com.aegischat.app.domain.ParsedPayload, textColor: Color, secondaryColor: Color) {
+    val context = LocalContext.current
+    Column {
+        Text(payload.title?.takeIf { it.isNotBlank() } ?: "Event", color = textColor, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        val whenLine = listOfNotNull(
+            payload.date?.takeIf { it.isNotBlank() },
+            payload.time?.takeIf { it.isNotBlank() },
+        ).joinToString(" · ")
+        if (whenLine.isNotBlank()) Text(whenLine, color = secondaryColor, fontSize = 12.sp)
+        if (!payload.location.isNullOrBlank()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.LocationOn, contentDescription = null, tint = secondaryColor, modifier = Modifier.size(13.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(payload.location ?: "", color = secondaryColor, fontSize = 12.sp)
+            }
+        }
+        if (!payload.description.isNullOrBlank()) {
+            Text(payload.description ?: "", color = textColor, fontSize = 13.sp)
+        }
+        Text(
+            "In Kalender eintragen",
+            color = Color(0xFF64D2FF),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(top = 4.dp).clickable {
+                openCalendar(context, payload.title ?: "Event", payload.date, payload.time, payload.location, payload.description)
+            },
+        )
+    }
+}
+
+@Composable
+private fun LocationDialog(
+    viewModel: ChatViewModel,
+    onDismiss: () -> Unit,
+    onPick: (Double, Double, String?, String?) -> Unit,
+    onRequestMyLocation: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val colors = SquallThemeTokens.colors
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<GeoResult>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Standort senden") },
+        text = {
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                SquallTextField(
+                    value = query,
+                    onValueChange = { query = it; error = null },
+                    label = "Adresse oder Ort suchen",
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        enabled = query.isNotBlank() && !loading,
+                        onClick = {
+                            loading = true
+                            error = null
+                            scope.launch {
+                                val list = viewModel.geoSearch(query)
+                                results = list
+                                loading = false
+                                if (list.isEmpty()) error = "Keine Treffer gefunden."
+                            }
+                        },
+                    ) { Text("Suchen") }
+                    TextButton(onClick = onRequestMyLocation) { Text("Mein Standort") }
+                }
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = colors.accent)
+                if (!error.isNullOrBlank()) Text(error ?: "", color = colors.danger, fontSize = 12.sp)
+                results.forEach { result ->
+                    Column(
+                        Modifier.fillMaxWidth().clickable {
+                            onPick(result.lat, result.lon, result.name?.takeIf { it.isNotBlank() } ?: result.displayName, result.displayName)
+                        }.padding(vertical = 8.dp),
+                    ) {
+                        Text(result.name?.takeIf { it.isNotBlank() } ?: result.displayName.orEmpty(), color = colors.text, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                        if (!result.displayName.isNullOrBlank() && result.displayName != result.name) {
+                            Text(result.displayName ?: "", color = colors.secondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text(String.format(Locale.GERMAN, "%.5f, %.5f", result.lat, result.lon), color = colors.secondary, fontSize = 11.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
+    )
+}
+
+@Composable
+private fun EventDialog(onDismiss: () -> Unit, onSend: (String, String?, String?, String?, String?) -> Unit) {
+    val colors = SquallThemeTokens.colors
+    var title by remember { mutableStateOf("") }
+    var date by remember { mutableStateOf("") }
+    var time by remember { mutableStateOf("") }
+    var location by remember { mutableStateOf("") }
+    var description by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Event senden") },
+        text = {
+            Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SquallTextField(value = title, onValueChange = { if (it.length <= 120) title = it; localError = null }, label = "Titel (Pflicht)")
+                SquallTextField(value = date, onValueChange = { date = it.take(10); localError = null }, label = "Datum (YYYY-MM-DD)")
+                SquallTextField(value = time, onValueChange = { time = it.take(5); localError = null }, label = "Uhrzeit (HH:MM)")
+                SquallTextField(value = location, onValueChange = { if (it.length <= 120) location = it }, label = "Ort")
+                SquallTextField(value = description, onValueChange = { if (it.length <= 500) description = it }, label = "Beschreibung")
+                if (!localError.isNullOrBlank()) Text(localError ?: "", color = colors.danger, fontSize = 12.sp)
+                Text("Datum oder Uhrzeit ist Pflicht.", color = colors.secondary, fontSize = 11.sp)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val cleanTitle = title.trim()
+                when {
+                    cleanTitle.isBlank() -> localError = "Bitte einen Titel eingeben."
+                    cleanTitle.length > 120 -> localError = "Titel darf max. 120 Zeichen lang sein."
+                    date.isBlank() && time.isBlank() -> localError = "Bitte Datum oder Uhrzeit angeben."
+                    date.isNotBlank() && !Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(date) -> localError = "Datum bitte als YYYY-MM-DD eingeben."
+                    time.isNotBlank() && !Regex("^\\d{2}:\\d{2}$").matches(time) -> localError = "Uhrzeit bitte als HH:MM eingeben."
+                    else -> onSend(
+                        cleanTitle,
+                        date.takeIf { it.isNotBlank() },
+                        time.takeIf { it.isNotBlank() },
+                        location.trim().takeIf { it.isNotBlank() },
+                        description.trim().takeIf { it.isNotBlank() },
+                    )
+                }
+            }) { Text("Senden") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
+    )
+}
+
+@Composable
+private fun ContactCardDialog(
+    contact: LocalContact?,
+    profile: Profile?,
+    verification: KeyVerificationState,
+    messages: List<ChatMessage>,
+    hasMore: Boolean,
+    loadingOlder: Boolean,
+    viewModel: ChatViewModel,
+    onLoadAll: () -> Unit,
+    onCall: () -> Unit,
+    onRename: () -> Unit,
+    onSecurityNumber: () -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = SquallThemeTokens.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var tab by remember { mutableStateOf(0) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    val number = contact?.number ?: profile?.mainNumber ?: viewModel.peer
+    val name = contact?.display ?: profile?.displayName ?: profile?.username ?: number
+    val bio = profile?.bio?.takeIf { it.isNotBlank() }
+    val avatar = contact?.avatarUrl ?: profile?.avatarUrl
+    val tabs = listOf("Alle", "Medien", "Dateien", "Links", "Orte")
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Kontaktkarte") },
+        text = {
+            Column(Modifier.heightIn(max = 480.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SquallAvatar(name = name, size = 52.dp, avatarUrl = avatar)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(name, color = colors.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(number, color = colors.secondary, fontSize = 13.sp)
+                        if (!bio.isNullOrBlank()) Text(bio ?: "", color = colors.secondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            when (verification) {
+                                KeyVerificationState.VERIFIED -> "Verifiziert"
+                                KeyVerificationState.CHANGED -> "Schlüssel geändert!"
+                                KeyVerificationState.UNAVAILABLE -> "Verifizierung nicht verfügbar"
+                                else -> "Nicht verifiziert"
+                            },
+                            color = when (verification) {
+                                KeyVerificationState.VERIFIED -> Color(0xFF34C759)
+                                KeyVerificationState.CHANGED -> colors.danger
+                                else -> colors.secondary
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                if (verification == KeyVerificationState.CHANGED) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Warning, contentDescription = null, tint = colors.danger, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Sicherheitsnummer hat sich geändert. Bitte erneut prüfen.", color = colors.danger, fontSize = 12.sp)
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(onClick = onCall) { Text("Anrufen") }
+                    TextButton(onClick = onRename) { Text("Bearbeiten") }
+                    TextButton(onClick = onSecurityNumber) { Text("Verifizieren") }
+                }
+                Row(
+                    Modifier.fillMaxWidth().background(colors.fill, RoundedCornerShape(10.dp)).padding(2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    tabs.forEachIndexed { index, label ->
+                        TextButton(onClick = { tab = index }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                            Text(label, color = if (tab == index) colors.accent else colors.secondary, fontSize = 12.sp, fontWeight = if (tab == index) FontWeight.SemiBold else FontWeight.Normal)
+                        }
+                    }
+                }
+                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                    when (tab) {
+                        0 -> {
+                            val mediaCount = messages.count { it.payload?.type == "file" && it.payload.mimeType?.startsWith("image/") == true }
+                            val fileCount = messages.count { it.payload?.type == "file" && it.payload.mimeType?.startsWith("image/") != true }
+                            val voiceCount = messages.count { it.payload?.type == "voice" }
+                            val placeCount = messages.count { it.payload?.type == "location" || it.payload?.type == "event" }
+                            Text("${messages.size} Nachrichten im lokalen Verlauf", color = colors.secondary, fontSize = 12.sp)
+                            Text("$mediaCount Bilder · $fileCount Dateien · $voiceCount Sprachnachrichten · $placeCount Orte/Events", color = colors.secondary, fontSize = 12.sp)
+                            Text(messages.lastOrNull()?.plaintext?.takeIf { it.isNotBlank() } ?: "", color = colors.text, fontSize = 13.sp, maxLines = 4, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
+                        }
+                        1 -> {
+                            val images = messages.filter { it.payload?.type == "file" && it.payload.mimeType?.startsWith("image/") == true && it.payload.fileUrl != null }
+                            if (images.isEmpty()) Text("Keine Medien", color = colors.secondary, fontSize = 13.sp)
+                            images.chunked(3).forEach { row ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    row.forEach { msg ->
+                                        ContactMediaThumb(msg.payload?.fileUrl ?: "", viewModel)
+                                    }
+                                }
+                                Spacer(Modifier.height(4.dp))
+                            }
+                        }
+                        2 -> {
+                            val files = messages.filter { it.payload?.type == "file" && it.payload.mimeType?.startsWith("image/") != true || it.payload?.type == "voice" }
+                            if (files.isEmpty()) Text("Keine Dateien", color = colors.secondary, fontSize = 13.sp)
+                            files.forEach { msg ->
+                                val p = msg.payload
+                                Row(
+                                    Modifier.fillMaxWidth().clickable {
+                                        val url = p?.fileUrl ?: return@clickable
+                                        scope.launch {
+                                            val name = p.fileName ?: "datei-$url.hashCode().m4a"
+                                            val f = viewModel.cacheDecrypted(url, name)
+                                            if (f != null) openFile(context, f, p.mimeType ?: "*/*")
+                                        }
+                                    }.padding(vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(Icons.Filled.Download, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Column {
+                                        Text(p?.fileName ?: if (p?.type == "voice") "Sprachnachricht" else "Datei", color = colors.text, fontSize = 14.sp)
+                                        Text(if (p?.type == "voice") "${((p.duration ?: 0L) / 1000)} s" else formatFileSize(p?.fileSize ?: 0L), color = colors.secondary, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                        3 -> {
+                            val links = messages.flatMap { msg ->
+                                val text = when {
+                                    msg.payload == null -> msg.plaintext
+                                    msg.payload.type == "group_chat" || msg.payload.type == "text" -> msg.payload.text
+                                    else -> null
+                                }
+                                LinkDetection.allUrls(text)
+                            }.distinct()
+                            if (links.isEmpty()) Text("Keine Links", color = colors.secondary, fontSize = 13.sp)
+                            links.forEach { url ->
+                                Text(
+                                    url,
+                                    color = colors.accent,
+                                    fontSize = 13.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.fillMaxWidth().clickable { openUrl(context, url) }.padding(vertical = 6.dp),
+                                )
+                            }
+                        }
+                        else -> {
+                            val places = messages.filter { it.payload?.type == "location" || it.payload?.type == "event" }
+                            if (places.isEmpty()) Text("Keine Orte oder Events", color = colors.secondary, fontSize = 13.sp)
+                            places.forEach { msg ->
+                                val p = msg.payload ?: return@forEach
+                                if (p.type == "location") {
+                                    Column(
+                                        Modifier.fillMaxWidth().clickable { openMaps(context, p.lat ?: 0.0, p.lon ?: 0.0, p.label) }.padding(vertical = 6.dp),
+                                    ) {
+                                        Text(p.label?.takeIf { it.isNotBlank() } ?: "Standort", color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                        if (!p.address.isNullOrBlank()) Text(p.address ?: "", color = colors.secondary, fontSize = 12.sp)
+                                    }
+                                } else {
+                                    Column(
+                                        Modifier.fillMaxWidth().clickable {
+                                            openCalendar(context, p.title ?: "Event", p.date, p.time, p.location, p.description)
+                                        }.padding(vertical = 6.dp),
+                                    ) {
+                                        Text(p.title?.takeIf { it.isNotBlank() } ?: "Event", color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                        Text(listOfNotNull(p.date?.takeIf { it.isNotBlank() }, p.time?.takeIf { it.isNotBlank() }, p.location?.takeIf { it.isNotBlank() }).joinToString(" · "), color = colors.secondary, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (hasMore) {
+                        TextButton(onClick = onLoadAll, enabled = !loadingOlder, modifier = Modifier.fillMaxWidth()) {
+                            Text(if (loadingOlder) "Lade …" else "Alle Nachrichten laden", color = colors.accent, fontSize = 12.sp)
+                        }
+                    }
+                }
+                if (!confirmDelete) {
+                    TextButton(onClick = { confirmDelete = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Kontakt entfernen", color = colors.danger, fontSize = 13.sp)
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Wirklich entfernen?", color = colors.danger, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        TextButton(onClick = onDelete) { Text("Entfernen", color = colors.danger) }
+                        TextButton(onClick = { confirmDelete = false }) { Text("Abbrechen") }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Schließen") } },
+    )
+}
+
+@Composable
+private fun ContactMediaThumb(fileUrl: String, viewModel: ChatViewModel) {
+    val colors = SquallThemeTokens.colors
+    val bytes by produceState<ByteArray?>(initialValue = null, fileUrl) {
+        if (fileUrl.isNotBlank()) value = viewModel.downloadDecrypted(fileUrl)
+    }
+    Box(
+        Modifier.size(76.dp).clip(RoundedCornerShape(8.dp)).background(colors.fill),
+        contentAlignment = Alignment.Center,
+    ) {
+        val data = bytes
+        if (data != null) {
+            AsyncImage(
+                model = ByteBuffer.wrap(data),
+                contentDescription = "Medium",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Text("…", color = colors.secondary, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun SecurityNumberDialog(
+    peerNumber: String,
+    localPublicKey: String,
+    peerPublicKey: String,
+    verification: KeyVerificationState,
+    onMarkVerified: () -> Unit,
+    onUnmark: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = SquallThemeTokens.colors
+    val available = localPublicKey.isNotBlank() && peerPublicKey.isNotBlank()
+    val groups = remember(localPublicKey, peerPublicKey) {
+        if (available) SecurityNumber.groups(localPublicKey, peerPublicKey) else emptyList()
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Sicherheitsnummer") },
+        text = {
+            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!available) {
+                    Text("Sicherheitsnummer ist für diesen Kontakt nicht verfügbar.", color = colors.secondary, fontSize = 13.sp)
+                } else {
+                    Text("Vergleiche diese 12 Gruppen mit deinem Gegenüber:", color = colors.secondary, fontSize = 12.sp)
+                    groups.chunked(4).forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            row.forEach { group ->
+                                Text(group, color = colors.text, fontSize = 18.sp, fontWeight = FontWeight.Medium, letterSpacing = 1.sp, modifier = Modifier.padding(vertical = 2.dp))
+                            }
+                        }
+                    }
+                    Text("Dein Fingerprint: ${SecurityNumber.fingerprint(localPublicKey)}", color = colors.secondary, fontSize = 11.sp)
+                    Text("Fingerprint $peerNumber: ${SecurityNumber.fingerprint(peerPublicKey)}", color = colors.secondary, fontSize = 11.sp)
+                }
+                Text(
+                    when (verification) {
+                        KeyVerificationState.VERIFIED -> "Status: Verifiziert"
+                        KeyVerificationState.CHANGED -> "Status: Schlüssel geändert – Sicherheitsnummer hat sich geändert!"
+                        KeyVerificationState.UNAVAILABLE -> "Status: Nicht verfügbar"
+                        else -> "Status: Nicht verifiziert"
+                    },
+                    color = when (verification) {
+                        KeyVerificationState.VERIFIED -> Color(0xFF34C759)
+                        KeyVerificationState.CHANGED -> colors.danger
+                        else -> colors.text
+                    },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        },
+        confirmButton = {
+            if (available) {
+                if (verification == KeyVerificationState.VERIFIED) {
+                    TextButton(onClick = onUnmark) { Text("Verifizierung aufheben") }
+                } else {
+                    TextButton(onClick = onMarkVerified) { Text("Als verifiziert markieren") }
+                }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Schließen") } },
+    )
 }

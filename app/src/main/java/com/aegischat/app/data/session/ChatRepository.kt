@@ -99,6 +99,8 @@ class ChatRepository(
     @Volatile var onUnauthorized: () -> Unit = {}
     @Volatile var activeRoomId: String? = null
     @Volatile var appInForeground: Boolean = false
+    @Volatile var lastCallOfferCreatedAt: Long? = null
+    @Volatile var lastCallOfferMessageId: String? = null
 
     private val sharedKeys = ConcurrentHashMap<String, ByteArray>()
     private val ownNumbers = ConcurrentHashMap.newKeySet<String>()
@@ -179,6 +181,7 @@ class ChatRepository(
             readReceiptsEnabled = profile.readReceiptsEnabled,
             paddingEnabled = settings.paddingEnabled.value,
             lastSenderNumber = settings.lastSenderNumber.value,
+            accountPassword = password,
         )
         settings.savedIdentifier = identifier
         settings.displayName = session.displayName
@@ -213,6 +216,7 @@ class ChatRepository(
             pushEnabled = settings.pushEnabled.value,
             readReceiptsEnabled = profile.readReceiptsEnabled,
             paddingEnabled = settings.paddingEnabled.value,
+            accountPassword = password,
         )
         settings.savedIdentifier = username
         settings.displayName = session.displayName
@@ -445,11 +449,48 @@ class ChatRepository(
             }
         }
 
-        val decrypted = decryptEntity(entity)
-        _updates.tryEmit(RealtimeUpdate.NewMessage(decrypted, roomId, peer, fromMe))
-        if (decrypted.payload?.type == "call-signal") {
-            _updates.tryEmit(RealtimeUpdate.CallSignal(decrypted.payload, roomId, dto.id, peer))
+        if (!fromMe && sharedKeys[peer] == null) {
+            runCatching { ensureSharedKey(peer) }
         }
+        val decrypted = decryptEntity(entity)
+        val groupPayload = decrypted.payload
+        if (groupPayload?.type == "group_chat") {
+            val gid = groupPayload.groupId?.takeIf { it.isNotBlank() }
+            if (gid != null && groupDao.getGroup(gid) == null) {
+                val name = groupPayload.groupName?.takeIf { it.isNotBlank() } ?: "Gruppe"
+                val explicitMembers = groupPayload.members?.map { it.trim() }?.filter { it.isNotBlank() }.orEmpty()
+                val members = (explicitMembers + peer + (session?.mainNumber ?: ""))
+                    .map { it.trim() } .filter { it.isNotBlank() && it != session?.mainNumber }
+                    .distinct()
+                groupDao.upsert(
+                    GroupEntity(
+                        gid,
+                        name,
+                        json.encodeToString(ListSerializer(String.serializer()), members.takeIf { it.isNotEmpty() } ?: listOf(peer)),
+                    ),
+                )
+                _updates.tryEmit(RealtimeUpdate.ChatsChanged)
+            }
+        }
+        val isCallSignal = decrypted.payload?.type == "call-signal"
+        if (isCallSignal) {
+            val event = decrypted.payload?.event
+            if (event == "call-offer") {
+                lastCallOfferCreatedAt = createdAt
+                lastCallOfferMessageId = dto.id
+            }
+            if (!fromMe) {
+                _updates.tryEmit(RealtimeUpdate.CallSignal(decrypted.payload!!, roomId, dto.id, peer))
+            }
+            // Call signals must never appear in the chat history: remove local row and D1 entry.
+            runCatching { messageDao.deleteById(dto.id) }
+            if (!fromMe) {
+                scopeRef?.launch(Dispatchers.IO) { runCatching { api.deleteMessage(dto.id) } }
+            }
+            _updates.tryEmit(RealtimeUpdate.ChatsChanged)
+            return@withContext
+        }
+        _updates.tryEmit(RealtimeUpdate.NewMessage(decrypted, roomId, peer, fromMe))
     }
 
     suspend fun sendText(
@@ -541,16 +582,45 @@ class ChatRepository(
 
     suspend fun sendGroupMessage(group: Group, text: String, senderNumber: String): Result<Unit> = withContext(Dispatchers.IO) {
         try {
+            val allMembers = (group.members + senderNumber).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            // Local echo in the group history (Room), encrypted with the first member's key.
+            val firstPeer = group.members.firstOrNull()
+            if (firstPeer != null) {
+                val key = ensureSharedKey(firstPeer)
+                val payload = MessagePayload.GroupChat(group.id, group.name, text, senderNumber, allMembers)
+                val localId = "local-${java.util.UUID.randomUUID()}"
+                messageDao.upsert(
+                    MessageEntity(
+                        id = localId,
+                        roomId = group.id,
+                        senderId = null,
+                        recipientId = null,
+                        senderNumber = senderNumber,
+                        recipientNumber = firstPeer,
+                        encryptedPayload = CryptoEngine.encryptPayload(payload.encode(), key, settings.paddingEnabled.value),
+                        createdAt = System.currentTimeMillis(),
+                        expiresAt = null,
+                        viewOnce = false,
+                        viewedAt = null,
+                        deliveredAt = System.currentTimeMillis(),
+                        readAt = null,
+                        messageType = null,
+                        fromMe = true,
+                    ),
+                )
+            }
             for (member in group.members) {
                 val payload = MessagePayload.GroupChat(
                     groupId = group.id,
                     groupName = group.name,
                     text = text,
                     sender = senderNumber,
+                    members = allMembers,
                 )
                 val result = sendPayload(member, payload, senderNumber)
                 if (result.isFailure) return@withContext result
             }
+            _updates.tryEmit(RealtimeUpdate.ChatsChanged)
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(ErrorMapper.toApiException(e))
@@ -620,7 +690,16 @@ class ChatRepository(
 
     fun cachedKey(peer: String): ByteArray? = sharedKeys[peer]
 
+    suspend fun deleteCallSignalMessage(messageId: String) = withContext(Dispatchers.IO) {
+        messageDao.deleteById(messageId)
+        runCatching { api.deleteMessage(messageId) }
+    }
+
     fun decryptEntity(entity: MessageEntity): ChatMessage {
+        if (entity.encryptedPayload.startsWith("LOCAL:")) {
+            val plain = entity.encryptedPayload.removePrefix("LOCAL:")
+            return ChatMessage(entity, PayloadParser.parse(plain), plain, failed = false)
+        }
         val peer = if (entity.fromMe) entity.recipientNumber else entity.senderNumber
         val key = sharedKeys[peer] ?: sharedKeys[entity.roomId]
         if (key == null) {
@@ -819,6 +898,36 @@ class ChatRepository(
         messageDao.deleteExpired(System.currentTimeMillis())
     }
 
+    /** Local call log entry (call_event), never sent to the peer. */
+    suspend fun saveCallEvent(peer: String, callType: String, event: String, duration: Int) = withContext(Dispatchers.IO) {
+        if (peer.isBlank()) return@withContext
+        val chat = chatDao.findByPeer(peer)
+        val roomId = chat?.roomId ?: peer
+        val now = System.currentTimeMillis()
+        val payload = MessagePayload.CallEvent(callType, event, duration).encode()
+        // Store plaintext wrapper as a local-only JSON (decryptEntity falls back to failed otherwise).
+        val entity = MessageEntity(
+            id = "calllog-${java.util.UUID.randomUUID()}",
+            roomId = roomId,
+            senderId = null,
+            recipientId = null,
+            senderNumber = if (event == "missed") peer else (session?.mainNumber ?: ""),
+            recipientNumber = if (event == "missed") (session?.mainNumber ?: "") else peer,
+            encryptedPayload = "LOCAL:$payload",
+            createdAt = now,
+            expiresAt = null,
+            viewOnce = false,
+            viewedAt = null,
+            deliveredAt = now,
+            readAt = null,
+            messageType = "call_event",
+            fromMe = event != "missed",
+        )
+        messageDao.upsert(entity)
+        _updates.tryEmit(RealtimeUpdate.NewMessage(ChatMessage(entity, PayloadParser.parse(payload), payload, false), roomId, peer, entity.fromMe))
+        _updates.tryEmit(RealtimeUpdate.ChatsChanged)
+    }
+
     // ------------------------------------------------------------ files
 
     suspend fun downloadDecrypted(fileUrl: String, peer: String): ByteArray = withContext(Dispatchers.IO) {
@@ -885,6 +994,50 @@ class ChatRepository(
     fun observeContacts(): Flow<List<LocalContact>> =
         contactDao.observeContacts().map { list -> list.map { it.toLocal() } }
 
+    // ------------------------------------------------------------ verification
+
+    fun verificationState(number: String, publicKey: String?): com.aegischat.app.domain.KeyVerificationState {
+        if (number.isBlank() || number == "11111111" || number == "00000000" || publicKey.isNullOrBlank()) {
+            return com.aegischat.app.domain.KeyVerificationState.UNAVAILABLE
+        }
+        val verified = session?.verifiedContacts?.get(number) ?: return com.aegischat.app.domain.KeyVerificationState.UNVERIFIED
+        return if (verified.pubKey == publicKey) com.aegischat.app.domain.KeyVerificationState.VERIFIED
+        else com.aegischat.app.domain.KeyVerificationState.CHANGED
+    }
+
+    suspend fun markContactVerified(number: String, publicKey: String): SessionData? = withContext(Dispatchers.IO) {
+        val current = session ?: return@withContext null
+        if (number.isBlank() || publicKey.isBlank()) return@withContext current
+        val updated = current.copy(
+            verifiedContacts = current.verifiedContacts + (number to com.aegischat.app.domain.VerifiedContact(publicKey, System.currentTimeMillis())),
+        )
+        session = updated
+        _updates.tryEmit(RealtimeUpdate.ChatsChanged)
+        updated
+    }
+
+    suspend fun unmarkContactVerified(number: String): SessionData? = withContext(Dispatchers.IO) {
+        val current = session ?: return@withContext null
+        val updated = current.copy(verifiedContacts = current.verifiedContacts - number)
+        session = updated
+        _updates.tryEmit(RealtimeUpdate.ChatsChanged)
+        updated
+    }
+
+    suspend fun sendEvent(
+        peer: String,
+        title: String,
+        date: String?,
+        time: String?,
+        location: String?,
+        description: String?,
+        senderNumber: String,
+    ): Result<Unit> = sendPayload(
+        peer = peer,
+        payload = MessagePayload.Event(title, date, time, location, description),
+        senderNumber = senderNumber,
+    )
+
     private fun ContactEntity.toLocal() = LocalContact(
         number = number,
         username = username,
@@ -939,7 +1092,8 @@ class ChatRepository(
         groupDao.observeGroups().map { list -> list.map { it.toGroup() } }
 
     suspend fun createGroup(name: String, members: List<String>): Group = withContext(Dispatchers.IO) {
-        val group = Group(id = java.util.UUID.randomUUID().toString(), name = name, members = members)
+        val digits = (1..8).joinToString("") { ((System.nanoTime() + it * 7919) % 10).let { d -> kotlin.math.abs(d).toString() } }
+        val group = Group(id = "grp-$digits", name = name, members = members)
         groupDao.upsert(GroupEntity(group.id, group.name, json.encodeToString(ListSerializer(String.serializer()), group.members)))
         group
     }
@@ -1000,9 +1154,12 @@ class ChatRepository(
         updated
     }
 
-    suspend fun registerPushToken(token: String) = withContext(Dispatchers.IO) {
-        if (!settings.pushEnabled.value) return@withContext
-        runCatching { api.registerPushToken(token) }
+    suspend fun registerPushToken(token: String): Boolean? = withContext(Dispatchers.IO) {
+        if (!settings.pushEnabled.value) return@withContext null
+        val result = runCatching { api.registerPushToken(token) }
+        val configured = result.getOrNull()
+        if (configured != null) settings.pushServerConfigured = configured
+        configured
     }
 
     suspend fun unregisterPushToken() = withContext(Dispatchers.IO) {
@@ -1012,11 +1169,11 @@ class ChatRepository(
     }
 
     suspend fun deactivateAccount() = withContext(Dispatchers.IO) {
-        api.deactivateAccount()
+        api.deactivateAccount(session?.user?.id.orEmpty())
     }
 
     suspend fun deleteAccount() = withContext(Dispatchers.IO) {
-        api.deleteAccount()
+        api.deleteAccount(session?.user?.id.orEmpty())
     }
 
     private fun JsonObject.str(key: String): String? =

@@ -69,8 +69,13 @@ data class Profile(
     @SerialName("read_receipts_enabled") val readReceiptsEnabled: Boolean = true,
     @SerialName("public_key") val publicKey: String? = null,
     @SerialName("encrypted_private_key") val encryptedPrivateKey: String? = null,
+    @SerialName("is_admin") val isAdmin: Boolean = false,
+    @SerialName("is_support") val isSupport: Boolean = false,
+    @SerialName("is_burner") val isBurner: Boolean = false,
+    @SerialName("is_disabled") val isDisabled: Boolean = false,
 ) {
     val number: String get() = mainNumber ?: ""
+    val isAdminOrNull: Boolean? get() = if (isAdmin) true else null
 }
 
 @Serializable
@@ -84,9 +89,25 @@ data class AuthResponse(
 data class PublicSettings(
     @SerialName("require_invite_code") val requireInviteCode: Boolean = false,
     val banner: String? = null,
+    val bannerConfig: BannerConfig? = null,
     @SerialName("maintenance_mode") val maintenanceMode: Boolean = false,
     @SerialName("maintenance_message") val maintenanceMessage: String? = null,
+    val vapidPublicKey: String? = null,
 ) {
+    val effectiveBannerText: String? get() = bannerConfig?.takeIf { it.enabled }?.text?.takeIf { it.isNotBlank() } ?: banner
+    val effectiveBannerType: String get() = bannerConfig?.type ?: "info"
+    val effectiveBannerLocation: String get() = bannerConfig?.location ?: "global"
+    val effectiveMaintenance: Boolean get() = maintenanceMode || bannerConfig?.let { false } == true
+    val effectiveMaintenanceMessage: String? get() = maintenanceMessage
+
+    @Serializable
+    data class BannerConfig(
+        val enabled: Boolean = false,
+        val text: String = "",
+        val type: String = "info",
+        val location: String = "global",
+    )
+
     companion object {
         /** Tolerant parser because field naming of the public settings endpoint is not documented in detail. */
         fun parse(obj: JsonObject): PublicSettings {
@@ -105,14 +126,27 @@ data class PublicSettings(
                 for (key in keys) {
                     val v = obj[key] ?: continue
                     if (v is JsonPrimitive) v.booleanOrNull?.let { return it }
+                    if (v is JsonObject) v["enabled"]?.let { (it as? JsonPrimitive)?.booleanOrNull?.let { b -> return b } }
                 }
                 return false
             }
+            val rawBanner = (obj["banner_config"] as? JsonObject)?.let { b ->
+                BannerConfig(
+                    enabled = b["enabled"]?.let { (it as? JsonPrimitive)?.booleanOrNull } ?: true,
+                    text = b["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    type = b["type"]?.jsonPrimitive?.contentOrNull ?: "info",
+                    location = b["location"]?.jsonPrimitive?.contentOrNull ?: "global",
+                )
+            }
+            val maintenanceObj = obj["maintenance_mode"] as? JsonObject
             return PublicSettings(
                 requireInviteCode = bool("require_invite_code", "invite_required", "invite_only"),
                 banner = str("banner", "banner_text", "announcement"),
+                bannerConfig = rawBanner,
                 maintenanceMode = bool("maintenance_mode", "maintenance", "maintenance_enabled"),
-                maintenanceMessage = str("maintenance_message", "maintenance_text"),
+                maintenanceMessage = str("maintenance_message", "maintenance_text")
+                    ?: maintenanceObj?.get("message")?.let { (it as? JsonPrimitive)?.contentOrNull },
+                vapidPublicKey = str("vapidPublicKey"),
             )
         }
     }

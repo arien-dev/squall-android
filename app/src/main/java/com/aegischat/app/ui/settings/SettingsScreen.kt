@@ -1,8 +1,13 @@
 package com.aegischat.app.ui.settings
 
 import android.Manifest
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -58,6 +63,9 @@ import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import com.aegischat.app.AppViewModel
 import com.aegischat.app.BuildConfig
+import com.aegischat.app.domain.BackupExporter
+import com.aegischat.app.domain.DeadManOption
+import com.aegischat.app.notifications.IncomingCallRinger
 import com.aegischat.app.ui.lock.BiometricHelper
 import com.aegischat.app.ui.theme.PrimaryButton
 import com.aegischat.app.ui.theme.SettingsRow
@@ -76,6 +84,7 @@ fun SettingsScreen(
     onOpenBurners: () -> Unit,
     onOpenQr: () -> Unit,
     onOpenSupport: () -> Unit,
+    onOpenAdmin: () -> Unit,
 ) {
     val colors = SquallThemeTokens.colors
     val context = LocalContext.current
@@ -88,13 +97,60 @@ fun SettingsScreen(
     val biometricEnabled by settings.biometricEnabled.collectAsState()
     val readReceipts by settings.readReceipts.collectAsState()
     val paddingEnabled by settings.paddingEnabled.collectAsState()
+    val watermarkEnabled by settings.watermarkEnabled.collectAsState()
+    val notificationPreview by settings.notificationPreview.collectAsState()
+    val stealthMode by settings.stealthMode.collectAsState()
+    val chatTheme by settings.chatTheme.collectAsState()
+    val chatFont by settings.chatFontSize.collectAsState()
+    val bubbleWidth by settings.bubbleWidthPercent.collectAsState()
+    val bubbleColor by settings.bubbleColor.collectAsState()
     val vault = appViewModel.container.vault
+
+    var showPanicDialog by remember { mutableStateOf(false) }
+    var showDeadManDialog by remember { mutableStateOf(false) }
+    var showStealthDialog by remember { mutableStateOf(false) }
+    var showThemeDialog by remember { mutableStateOf(false) }
+    var showEmergency by remember { mutableStateOf(false) }
+    var deadMan by remember { mutableStateOf(appViewModel.deadManOption()) }
+    var panicConfigured by remember { mutableStateOf(appViewModel.isPanicConfigured()) }
+    var fullScreenAllowed by remember { mutableStateOf(appViewModel.container.notifications.canUseFullScreenIntent()) }
+    var feedback by remember { mutableStateOf<String?>(null) }
+    var pushServerConfigured by remember { mutableStateOf(settings.pushServerConfigured) }
+
+    val backupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) {
+            val s = appServiceSession(appViewModel)
+            if (s == null) {
+                feedback = "Nicht angemeldet."
+            } else {
+                val enc = s.profile.encryptedPrivateKey.orEmpty()
+                val content = runCatching {
+                    BackupExporter.build(
+                        userId = s.user.id,
+                        username = s.username,
+                        mainNumber = s.mainNumber,
+                        publicKey = s.publicKey,
+                        encryptedPrivateKey = enc,
+                    )
+                }.getOrNull()
+                if (content == null) {
+                    feedback = "Schlüssel-Backup konnte nicht erstellt werden."
+                } else {
+                    val ok = runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray(Charsets.UTF_8)) }
+                    }.isSuccess
+                    feedback = if (ok) "Backup gespeichert. Mit Kontopasswort geschützt; die Web-App hat keinen Import." else "Backup konnte nicht gespeichert werden."
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) { viewModel.loadPasskeys() }
 
     var showPasscodeDialog by remember { mutableStateOf(false) }
     var showDeactivate by remember { mutableStateOf(false) }
     var showDelete by remember { mutableStateOf(false) }
     var showLogout by remember { mutableStateOf(false) }
-    var feedback by remember { mutableStateOf<String?>(null) }
 
     var notificationPermissionGranted by remember {
         mutableStateOf(
@@ -282,9 +338,10 @@ fun SettingsScreen(
                     SettingsRow(
                         title = "Push-Benachrichtigungen",
                         subtitle = when {
-                            !BuildConfig.HAS_FIREBASE -> "Push noch nicht eingerichtet"
+                            !BuildConfig.HAS_FIREBASE -> "Firebase fehlt (google-services.json)"
                             !pushEnabled -> "Deaktiviert"
                             !notificationPermissionGranted -> "Berechtigung fehlt"
+                            pushServerConfigured == false -> "Push-Server nicht eingerichtet (FIREBASE_SERVICE_ACCOUNT fehlt)"
                             else -> "Aktiv"
                         },
                         icon = Icons.Filled.Notifications,
@@ -308,12 +365,177 @@ fun SettingsScreen(
                     )
                 }
 
+                SquallSettingsGroup(title = "Sicherheit & Funktionen") {
+                    SettingsRow(
+                        title = "Wasserzeichen im Chat",
+                        subtitle = if (watermarkEnabled) "Aktiv" else "Aus",
+                        trailing = { Switch(checked = watermarkEnabled, onCheckedChange = { settings.setWatermarkEnabled(it) }) },
+                    )
+                    ThinDivider()
+                    SettingsRow(
+                        title = "Nachrichtenvorschau",
+                        subtitle = "Nur bei entsperrtem Vault; max. 140 Zeichen",
+                        trailing = { Switch(checked = notificationPreview, onCheckedChange = { settings.setNotificationPreview(it) }) },
+                    )
+                    ThinDivider()
+                    SettingsRow(
+                        title = "Stealth-Modus",
+                        subtitle = when (stealthMode) { "calculator" -> "Taschenrechner" ; "notes" -> "Meine Notizen" ; else -> "Aus (SQUALL)" },
+                        onClick = { showStealthDialog = true },
+                    )
+                    ThinDivider()
+                    SettingsRow(
+                        title = "Dead-Man's-Switch",
+                        subtitle = if (deadMan == DeadManOption.OFF) "Aus" else "Löscht lokal nach ${deadMan.label} Inaktivität",
+                        onClick = { showDeadManDialog = true },
+                    )
+                    ThinDivider()
+                    SettingsRow(
+                        title = "Panik-Passwort",
+                        subtitle = if (panicConfigured) "Gesetzt (löscht lokal bei Eingabe)" else "Nicht gesetzt",
+                        onClick = { if (panicConfigured) { appViewModel.removePanicPassword { panicConfigured = false; feedback = "Panik-Passwort entfernt." } } else showPanicDialog = true },
+                    )
+                    ThinDivider()
+                    SettingsRow(
+                        title = "Schlüssel-Backup",
+                        subtitle = "Verschlüsselt als JSON exportieren (SAF)",
+                        onClick = {
+                            val s = appServiceSession(appViewModel)
+                            backupLauncher.launch(BackupExporter.fileName(s?.mainNumber ?: "unknown"))
+                        },
+                    )
+                    ThinDivider()
+                    SettingsRow(
+                        title = "Einführungstour erneut starten",
+                        onClick = { appViewModel.restartOnboarding() },
+                    )
+                }
+
+                SquallSettingsGroup(title = "Chat-Design") {
+                    SettingsRow(
+                        title = "Chat-Theme",
+                        subtitle = chatTheme.replaceFirstChar { it.uppercase() },
+                        onClick = { showThemeDialog = true },
+                    )
+                    ThinDivider()
+                    SettingsRow(
+                        title = "Chat-Schriftgröße",
+                        subtitle = String.format(java.util.Locale.GERMAN, "%.1f", chatFont),
+                        trailing = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = { settings.setChatFontSize((chatFont - 0.5f).coerceAtLeast(12f)) }) { Text("−", fontSize = 20.sp) }
+                                TextButton(onClick = { settings.setChatFontSize((chatFont + 0.5f).coerceAtMost(22f)) }) { Text("+", fontSize = 20.sp) }
+                            }
+                        },
+                    )
+                    ThinDivider()
+                    SettingsRow(
+                        title = "Blasengröße",
+                        subtitle = "$bubbleWidth %",
+                        trailing = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = { settings.setBubbleWidthPercent((bubbleWidth - 2).coerceAtLeast(50)) }) { Text("−", fontSize = 20.sp) }
+                                TextButton(onClick = { settings.setBubbleWidthPercent((bubbleWidth + 2).coerceAtMost(88)) }) { Text("+", fontSize = 20.sp) }
+                            }
+                        },
+                    )
+                    ThinDivider()
+                    SettingsRow(
+                        title = "Eigene Blasenfarbe",
+                        subtitle = bubbleColor ?: "Standard",
+                        trailing = { if (bubbleColor != null) TextButton(onClick = { settings.setBubbleColor(null) }) { Text("Zurücksetzen") } },
+                        onClick = { settings.setBubbleColor(listOf("#34C759", "#007AFF", "#FF9500", "#AF52DE", "#FF2D55", "#5856D6").random()) },
+                    )
+                }
+
+                SquallSettingsGroup(title = "Benachrichtigungen") {
+                    SettingsRow(
+                        title = "Test-Benachrichtigung",
+                        subtitle = "Prüft den Kanal aegis_messages unabhängig von Firebase",
+                        icon = Icons.Filled.Notifications,
+                        onClick = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                appViewModel.container.notifications.showTestNotification()
+                                feedback = "Test-Benachrichtigung gesendet."
+                            }
+                        },
+                    )
+                    ThinDivider()
+                    SettingsRow(
+                        title = "Vollbild-Anrufe",
+                        subtitle = if (fullScreenAllowed) "Berechtigung erteilt" else "Berechtigung fehlt – nur Heads-up",
+                        trailing = {
+                            if (!fullScreenAllowed) {
+                                TextButton(onClick = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(AndroidSettings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:${context.packageName}")),
+                                            )
+                                        }
+                                    }
+                                }) { Text("Erlauben") }
+                            }
+                        },
+                        onClick = {
+                            fullScreenAllowed = appViewModel.container.notifications.canUseFullScreenIntent()
+                        },
+                    )
+                }
+
+                SquallSettingsGroup(title = "Passkeys") {
+                    SettingsRow(
+                        title = "Passkey hinzufügen",
+                        subtitle = if (state.passkeysLoading) "Lade …" else "${state.passkeys.size} Passkey(s) auf dem Server",
+                        icon = Icons.Filled.Fingerprint,
+                        onClick = { if (!state.passkeyBusy) viewModel.addPasskey(context, BuildConfig.API_BASE_URL) },
+                    )
+                    state.passkeys.forEach { pk ->
+                        ThinDivider()
+                        SettingsRow(
+                            title = pk.name ?: "Passkey",
+                            subtitle = "Entfernen",
+                            destructive = true,
+                            onClick = { viewModel.deletePasskey(pk.id) },
+                        )
+                    }
+                }
+
+                if (appState.session?.profile?.isAdmin == true) {
+                    SquallSettingsGroup(title = "Administration") {
+                        SettingsRow(
+                            title = "Admin-Dashboard",
+                            subtitle = "Statistiken, Einladungen, System, Nutzer, Tickets",
+                            onClick = onOpenAdmin,
+                        )
+                    }
+                }
+
                 SquallSettingsGroup(title = "Hilfe") {
                     SettingsRow(
                         title = "Support",
                         subtitle = "Ticket erstellen und Antworten verfolgen",
                         icon = Icons.Filled.Email,
                         onClick = onOpenSupport,
+                    )
+                }
+
+                SquallSettingsGroup(title = "Weitere Funktionen") {
+                    SettingsRow(
+                        title = "Panik-Passwort testen",
+                        subtitle = "Setzt das lokale Wipe-Passwort (nicht das Web-Panik-Passwort)",
+                        onClick = { if (panicConfigured) { appViewModel.removePanicPassword { panicConfigured = false } } else showPanicDialog = true },
+                    )
+                    ThinDivider()
+                    SettingsRow(
+                        title = "Notfall-Sperre",
+                        subtitle = "Sofort Token, Schlüssel und lokale Daten löschen",
+                        destructive = true,
+                        onClick = { showEmergency = true },
                     )
                 }
 
@@ -411,7 +633,7 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { showDelete = false },
             title = { Text("Konto endgültig löschen?") },
-            text = { Text("Alle Daten, Chats und Schlüssel werden unwiderruflich gelöscht.") },
+            text = { Text("Alle Daten, Chats und Schlüssel werden unwiderruflich gelöscht. R2-Dateien werden vom Server nicht gelöscht.") },
             confirmButton = {
                 TextButton(onClick = {
                     showDelete = false
@@ -421,6 +643,160 @@ fun SettingsScreen(
             dismissButton = { TextButton(onClick = { showDelete = false }) { Text("Abbrechen") } },
         )
     }
+
+    if (showEmergency) {
+        AlertDialog(
+            onDismissRequest = { showEmergency = false },
+            title = { Text("Notfall-Sperre aktiv?") },
+            text = { Text("Token, Schlüssel, Vault, Room, Caches und Benachrichtigungen werden sofort gelöscht. Das Serverkonto bleibt bestehen.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showEmergency = false
+                    appViewModel.emergencyLock()
+                }) { Text("Jetzt sperren", color = colors.danger) }
+            },
+            dismissButton = { TextButton(onClick = { showEmergency = false }) { Text("Abbrechen") } },
+        )
+    }
+
+    if (showStealthDialog) {
+        val options = listOf("off" to "Aus (SQUALL)", "calculator" to "Taschenrechner", "notes" to "Meine Notizen")
+        AlertDialog(
+            onDismissRequest = { showStealthDialog = false },
+            title = { Text("Stealth-Modus") },
+            text = {
+                Column {
+                    options.forEach { (value, label) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                appViewModel.applyStealthMode(value)
+                                showStealthDialog = false
+                                feedback = "Launcher-Symbol wird aktualisiert (Tarnung, kein Schutz)."
+                            }.padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = stealthMode == value, onClick = {
+                                appViewModel.applyStealthMode(value)
+                                showStealthDialog = false
+                            })
+                            Text(label, color = colors.text, fontSize = 16.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showStealthDialog = false }) { Text("Schließen") } },
+        )
+    }
+
+    if (showDeadManDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeadManDialog = false },
+            title = { Text("Dead-Man's-Switch") },
+            text = {
+                Column {
+                    DeadManOption.entries.forEach { option ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                deadMan = option
+                                appViewModel.setDeadManOption(option)
+                                showDeadManDialog = false
+                                feedback = if (option == DeadManOption.OFF) "Dead-Man's-Switch aus." else "Dead-Man's-Switch: ${option.label}."
+                            }.padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = deadMan == option, onClick = {
+                                deadMan = option
+                                appViewModel.setDeadManOption(option)
+                                showDeadManDialog = false
+                            })
+                            Text(option.label, color = colors.text, fontSize = 16.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showDeadManDialog = false }) { Text("Schließen") } },
+        )
+    }
+
+    if (showThemeDialog) {
+        val themes = listOf("default" to "Standard", "ocean" to "Ocean", "violet" to "Violet", "rose" to "Rose", "sunset" to "Sunset", "midnight" to "Midnight")
+        AlertDialog(
+            onDismissRequest = { showThemeDialog = false },
+            title = { Text("Chat-Theme") },
+            text = {
+                Column {
+                    themes.forEach { (value, label) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                settings.setChatTheme(value)
+                                settings.setBubbleColor(null)
+                                showThemeDialog = false
+                            }.padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = chatTheme == value, onClick = {
+                                settings.setChatTheme(value)
+                                settings.setBubbleColor(null)
+                                showThemeDialog = false
+                            })
+                            Text(label, color = colors.text, fontSize = 16.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showThemeDialog = false }) { Text("Schließen") } },
+        )
+    }
+
+    if (showPanicDialog) {
+        PanicPasswordDialog(
+            onDismiss = { showPanicDialog = false },
+            onSubmit = { accountPassword, newPanic ->
+                appViewModel.setPanicPassword(accountPassword, newPanic) { ok, err ->
+                    if (ok) {
+                        panicConfigured = true
+                        feedback = "Panik-Passwort gesetzt. Bei Eingabe am Login/Lock-Screen wird lokal gewiped."
+                    } else {
+                        feedback = err ?: "Panik-Passwort konnte nicht gesetzt werden."
+                    }
+                }
+                showPanicDialog = false
+            },
+        )
+    }
+}
+
+private fun appServiceSession(appViewModel: AppViewModel): com.aegischat.app.data.session.SessionData? = appViewModel.state.value.session
+
+@Composable
+private fun PanicPasswordDialog(onDismiss: () -> Unit, onSubmit: (String, String) -> Unit) {
+    var accountPassword by remember { mutableStateOf("") }
+    var panic by remember { mutableStateOf("") }
+    var repeat by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Panik-Passwort setzen") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Bei Eingabe dieses Passworts werden lokale Daten still gelöscht. Es wird nur ein gesalzener Verifier außerhalb des Vaults gespeichert.", color = SquallThemeTokens.colors.secondary, fontSize = 12.sp)
+                SquallTextField(value = accountPassword, onValueChange = { accountPassword = it }, label = "Aktuelles Kontopasswort", visualTransformation = PasswordVisualTransformation())
+                SquallTextField(value = panic, onValueChange = { panic = it }, label = "Neues Panik-Passwort", visualTransformation = PasswordVisualTransformation())
+                SquallTextField(value = repeat, onValueChange = { repeat = it }, label = "Panik-Passwort wiederholen", visualTransformation = PasswordVisualTransformation())
+                if (!localError.isNullOrBlank()) Text(localError ?: "", color = SquallThemeTokens.colors.danger, fontSize = 13.sp)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                when {
+                    accountPassword.isBlank() || panic.length < 6 -> localError = "Bitte Passwörter mit mindestens 6 Zeichen eingeben."
+                    panic != repeat -> localError = "Die Passwörter stimmen nicht überein."
+                    else -> onSubmit(accountPassword, panic)
+                }
+            }) { Text("Setzen") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
+    )
 }
 
 @Composable

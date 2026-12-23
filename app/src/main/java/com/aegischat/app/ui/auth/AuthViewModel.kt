@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.aegischat.app.AppContainer
+import com.aegischat.app.SquallApp
 import com.aegischat.app.data.api.ApiException
 import com.aegischat.app.data.api.ErrorMapper
 import com.aegischat.app.data.passkey.PasskeyException
@@ -64,6 +65,18 @@ class AuthViewModel(private val container: AppContainer) : ViewModel() {
         _state.value = s.copy(loading = true, error = null, status = "Anmeldung läuft …")
         viewModelScope.launch {
             try {
+                // Panic password check before any network login.
+                val pre = runCatching { container.preUnlock.load() }.getOrNull()
+                if (pre?.panicVerifier?.matches(s.password) == true) {
+                    SquallApp.wipeLocalState(container.appContext, "Anmeldung fehlgeschlagen. Bitte Zugangsdaten prüfen.", true)
+                    _state.value = _state.value.copy(
+                        loading = false,
+                        status = null,
+                        password = "",
+                        error = "Anmeldung fehlgeschlagen. Bitte Zugangsdaten prüfen.",
+                    )
+                    return@launch
+                }
                 val session = container.repository.login(s.identifier.trim(), s.password)
                 _state.value = _state.value.copy(
                     loading = false,
@@ -99,10 +112,10 @@ class AuthViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             try {
                 val identifier = s.identifier.trim()
-                val options = container.api.passkeyLoginOptions(identifier)
-                val assertionJson = PasskeyManager.getAssertion(context, options.toString(), baseUrl)
+                val flow = container.api.passkeyLoginOptions(identifier)
+                val assertionJson = PasskeyManager.getAssertion(context, flow.options.toString(), baseUrl)
                 val credential = container.api.json.parseToJsonElement(assertionJson).jsonObject
-                val response = container.api.passkeyLoginVerify(identifier, credential)
+                val response = container.api.passkeyLoginVerify(flow.flowId, credential)
                 val session = container.repository.completePasskeyLogin(response, identifier, s.password)
                 _state.value = _state.value.copy(
                     loading = false,
@@ -113,8 +126,8 @@ class AuthViewModel(private val container: AppContainer) : ViewModel() {
             } catch (e: Exception) {
                 val message = when {
                     e is PasskeyException -> e.message ?: "Passkey-Anmeldung fehlgeschlagen."
-                    e is ApiException && (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501) ->
-                        "Passkey-Login ist auf dem Server noch nicht eingerichtet."
+                    e is ApiException && (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501 || e.statusCode == 400 || e.statusCode == 403) ->
+                        "Passkeys sind noch nicht freigeschaltet (assetlinks.json/Server-Konfiguration prüfen)."
                     else -> ErrorMapper.networkMessage(e)
                 }
                 _state.value = _state.value.copy(loading = false, status = null, error = message)

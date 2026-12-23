@@ -23,9 +23,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backspace
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.aegischat.app.PasscodeUnlockResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -58,6 +63,9 @@ fun LockScreen(appViewModel: AppViewModel, lockViewModel: LockViewModel) {
     val biometricEnabled by settings.biometricEnabled.collectAsState()
     val appState by appViewModel.state.collectAsState()
     var promptStarted by remember { mutableStateOf(false) }
+    var showPasswordDialog by remember { mutableStateOf(false) }
+    var passwordInput by remember { mutableStateOf("") }
+    var passwordError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         if (!promptStarted && biometricEnabled && appState.biometricAvailable && activity != null) {
@@ -209,7 +217,56 @@ fun LockScreen(appViewModel: AppViewModel, lockViewModel: LockViewModel) {
                     }
                 },
             )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "Mit Passwort entsperren",
+                color = colors.accent,
+                fontSize = 14.sp,
+                modifier = Modifier.clickable(enabled = state.lockoutRemainingMs == 0L) {
+                    passwordInput = ""
+                    passwordError = null
+                    showPasswordDialog = true
+                }.padding(8.dp),
+            )
         }
+    }
+
+    if (showPasswordDialog) {
+        AlertDialog(
+            onDismissRequest = { showPasswordDialog = false },
+            title = { Text("Mit Passwort entsperren") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = { passwordInput = it; passwordError = null },
+                        label = { Text("Kontopasswort") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                    )
+                    if (!passwordError.isNullOrBlank()) {
+                        Text(passwordError ?: "", color = colors.danger, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (passwordInput.isBlank()) {
+                        passwordError = "Bitte Passwort eingeben."
+                    } else {
+                        appViewModel.submitAccountPassword(passwordInput) { result ->
+                            when (result) {
+                                is PasscodeUnlockResult.Success -> showPasswordDialog = false
+                                is PasscodeUnlockResult.Wrong -> passwordError = "Passwort ist falsch."
+                                is PasscodeUnlockResult.LockedOut -> passwordError = "Zu viele Fehlversuche."
+                                is PasscodeUnlockResult.Error -> passwordError = result.message
+                            }
+                        }
+                    }
+                }) { Text("Entsperren") }
+            },
+            dismissButton = { TextButton(onClick = { showPasswordDialog = false }) { Text("Abbrechen") } },
+        )
     }
 }
 

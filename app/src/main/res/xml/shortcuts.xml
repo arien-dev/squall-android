@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_chat"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_new_chat"
+        android:shortcutLongLabel="@string/shortcut_new_chat">
+        <intent
+            android:action="com.aegischat.app.SHORTCUT"
+            android:targetPackage="com.aegischat.app"
+            android:targetClass="com.aegischat.app.MainActivity">
+            <extra android:name="squall_action" android:value="new-chat" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="settings"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_settings"
+        android:shortcutLongLabel="@string/shortcut_settings">
+        <intent
+            android:action="com.aegischat.app.SHORTCUT"
+            android:targetPackage="com.aegischat.app"
+            android:targetClass="com.aegischat.app.MainActivity">
+            <extra android:name="squall_action" android:value="settings" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="support"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_support"
+        android:shortcutLongLabel="@string/shortcut_support">
+        <intent
+            android:action="com.aegischat.app.SHORTCUT"
+            android:targetPackage="com.aegischat.app"
+            android:targetClass="com.aegischat.app.MainActivity">
+            <extra android:name="squall_action" android:value="support" />
+        </intent>
+    </shortcut>
+</shortcuts>

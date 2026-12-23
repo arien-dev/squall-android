@@ -6,7 +6,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import androidx.core.app.ServiceCompat
 import com.aegischat.app.SquallApp
+import com.aegischat.app.notifications.NotificationHelper
 
 class CallForegroundService : Service() {
     companion object {
@@ -34,14 +36,15 @@ class CallForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             else -> {
                 val callType = intent?.getStringExtra(EXTRA_CALL_TYPE) ?: "audio"
                 val app = application as? SquallApp
-                app?.container?.notifications?.showForegroundCallNotification(callType)
+                val notification = app?.container?.notifications?.showForegroundCallNotification(callType)
+                    ?: return START_NOT_STICKY
                 val type = if (callType == "video") {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
@@ -49,16 +52,21 @@ class CallForegroundService : Service() {
                 } else {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
                 }
-                val notification = androidx.core.app.NotificationCompat.Builder(this, com.aegischat.app.notifications.NotificationHelper.CHANNEL_CALLS)
-                    .setSmallIcon(com.aegischat.app.R.drawable.ic_squall_logo)
-                    .setContentTitle(getString(com.aegischat.app.R.string.call_running))
-                    .setContentText(if (callType == "video") "Videoanruf" else "Sprachanruf")
-                    .setOngoing(true)
-                    .build()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(com.aegischat.app.notifications.NotificationHelper.CALL_FOREGROUND_ID, notification, type)
-                } else {
-                    startForeground(com.aegischat.app.notifications.NotificationHelper.CALL_FOREGROUND_ID, notification)
+                try {
+                    ServiceCompat.startForeground(
+                        this,
+                        NotificationHelper.CALL_FOREGROUND_ID,
+                        notification,
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) type else 0,
+                    )
+                } catch (e: SecurityException) {
+                    // Missing camera/microphone permission: fall back to microphone-only if possible.
+                    try {
+                        val fallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
+                        ServiceCompat.startForeground(this, NotificationHelper.CALL_FOREGROUND_ID, notification, fallback)
+                    } catch (e2: Exception) {
+                        stopSelf()
+                    }
                 }
             }
         }

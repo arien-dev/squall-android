@@ -69,6 +69,48 @@ object SquallThemeTokens {
         @Composable get() = LocalSquallColors.current
 }
 
+/** Chat themes (default/ocean/violet/rose/sunset/midnight) with light and dark tokens. */
+object ChatVisuals {
+    data class ChatPalette(val ownLight: Color, val ownDark: Color, val otherLight: Color, val otherDark: Color)
+
+    private val palettes = mapOf(
+        "default" to ChatPalette(Color(0xFF0071EC), Color(0xFF0974DF), Color(0xFFE9E9EB), Color(0xFF26262A)),
+        "ocean" to ChatPalette(Color(0xFF0A84FF), Color(0xFF2AA7FF), Color(0xFFE3F2FD), Color(0xFF102A3A)),
+        "violet" to ChatPalette(Color(0xFF7C4DFF), Color(0xFF9E7BFF), Color(0xFFF0E9FF), Color(0xFF251B3A)),
+        "rose" to ChatPalette(Color(0xFFE91E63), Color(0xFFFF5C8A), Color(0xFFFCE4EC), Color(0xFF3A1824)),
+        "sunset" to ChatPalette(Color(0xFFF4511E), Color(0xFFFF7043), Color(0xFFFFF0E6), Color(0xFF3A2015)),
+        "midnight" to ChatPalette(Color(0xFF1F2A44), Color(0xFF3A4D7A), Color(0xFFE8ECF5), Color(0xFF151A26)),
+    )
+
+    fun ownBubbleColor(theme: String, isDark: Boolean, customHex: String?): Color {
+        if (!customHex.isNullOrBlank()) parseHex(customHex)?.let { return it }
+        val p = palettes[theme] ?: palettes.getValue("default")
+        return if (isDark) p.ownDark else p.ownLight
+    }
+
+    fun otherBubbleColor(theme: String, isDark: Boolean): Color {
+        val p = palettes[theme] ?: palettes.getValue("default")
+        return if (isDark) p.otherDark else p.otherLight
+    }
+
+    fun contrastTextColor(background: Color): Color {
+        val r = background.red * 255.0
+        val g = background.green * 255.0
+        val b = background.blue * 255.0
+        val luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+        return if (luminance > 0.6) Color(0xFF111B21) else Color.White
+    }
+
+    fun parseHex(hex: String): Color? {
+        val cleaned = hex.trim().removePrefix("#")
+        if (cleaned.length != 6 && cleaned.length != 8) return null
+        return runCatching {
+            val value = cleaned.toLong(16)
+            if (cleaned.length == 6) Color(0xFF000000 or value) else Color(value)
+        }.getOrNull()
+    }
+}
+
 @Composable
 fun SquallTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),

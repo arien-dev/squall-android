@@ -16,6 +16,8 @@ import com.aegischat.app.data.session.RealtimeUpdate
 import com.aegischat.app.domain.MessagePayload
 import com.aegischat.app.domain.ParsedPayload
 import com.aegischat.app.service.CallForegroundService
+import com.aegischat.app.notifications.IncomingCallRinger
+import com.aegischat.app.notifications.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -80,6 +82,7 @@ data class CallUiFlags(
     val speakerOn: Boolean = false,
     val videoEnabled: Boolean = true,
     val frontCamera: Boolean = true,
+    val voiceMaskEnabled: Boolean = false,
     val statusText: String? = null,
 )
 
@@ -114,6 +117,7 @@ class CallManager(
     val elapsedSeconds: StateFlow<Int> = _elapsedSeconds
 
     private var factory: PeerConnectionFactory? = null
+    private var voiceMaskFactory: VoiceMaskFactory? = null
     private var eglBase: EglBase? = null
     private var peerConnection: PeerConnection? = null
     private var audioSource: AudioSource? = null
@@ -227,14 +231,30 @@ class CallManager(
                 if (current == CallState.Idle) {
                     callType = data.callType ?: "audio"
                     senderNumber = session.mainNumber
+                    val offerAge = System.currentTimeMillis() - (repository.lastCallOfferCreatedAt ?: System.currentTimeMillis())
+                    if (offerAge > 45_000L) {
+                        val staleId = repository.lastCallOfferMessageId
+                        if (staleId != null) scope.launch(Dispatchers.IO) { runCatching { repository.deleteCallSignalMessage(staleId) } }
+                        return
+                    }
                     _state.value = CallState.Incoming(callId, peer, callType, data.sdp ?: "", System.currentTimeMillis())
                     startRinging()
+                    IncomingCallRinger.start(context)
+                    val notif = (context.applicationContext as? com.aegischat.app.SquallApp)?.container?.notifications
+                    val msgId = repository.lastCallOfferMessageId
+                    notif?.showIncomingCallNotification(msgId, peer, null, null)
+                    runCatching {
+                        context.startActivity(
+                            com.aegischat.app.ui.calls.CallActivity.intent(context, CallActivity.ACTION_OPEN, msgId, peer, null, null),
+                        )
+                    }
                     timeoutJob?.cancel()
                     timeoutJob = scope.launch {
                         delay(45_000)
                         val st = _state.value
                         if (st is CallState.Incoming && st.callId == callId) {
-                            sendSignal(peer, "call-end", callId, reason = "timeout")
+                            sendSignal(peer, "call-end", callId, reason = "cancelled")
+                            repository.saveCallEvent(peer, callType, "missed", 0)
                             cleanup()
                         }
                     }
@@ -285,6 +305,8 @@ class CallManager(
     fun acceptIncoming() {
         val incoming = _state.value as? CallState.Incoming ?: return
         stopRinging()
+        IncomingCallRinger.stop()
+        repository.lastCallOfferMessageId?.let { id -> scope.launch(Dispatchers.IO) { runCatching { repository.deleteCallSignalMessage(id) } } }
         timeoutJob?.cancel()
         callType = incoming.callType
         createPeerConnection()
@@ -326,6 +348,7 @@ class CallManager(
     fun rejectIncoming() {
         val incoming = _state.value as? CallState.Incoming ?: return
         sendSignal(incoming.peer, "call-end", incoming.callId, reason = "declined")
+        IncomingCallRinger.stop()
         cleanup()
     }
 
@@ -345,6 +368,9 @@ class CallManager(
         }
         if (callId != null && peer != null) {
             sendSignal(peer, "call-end", callId, reason = "hangup")
+            if (current is CallState.Active) {
+                scope.launch(Dispatchers.IO) { runCatching { repository.saveCallEvent(peer, callType, "ended", _elapsedSeconds.value) } }
+            }
         }
         cleanup()
     }
@@ -381,6 +407,12 @@ class CallManager(
         _flags.value = _flags.value.copy(videoEnabled = enabled)
     }
 
+    fun toggleVoiceMask() {
+        val enabled = !_flags.value.voiceMaskEnabled
+        voiceMaskFactory?.setEnabled(enabled)
+        _flags.value = _flags.value.copy(voiceMaskEnabled = enabled)
+    }
+
     // ------------------------------------------------------------ WebRTC setup
 
     private fun ensureFactory(): PeerConnectionFactory {
@@ -394,10 +426,13 @@ class CallManager(
         _eglContext.value = egl.eglBaseContext
         val encoder = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
         val decoder = DefaultVideoDecoderFactory(egl.eglBaseContext)
-        val created = PeerConnectionFactory.builder()
+        val maskFactory = VoiceMaskFactory(context)
+        maskFactory.setEnabled(_flags.value.voiceMaskEnabled)
+        voiceMaskFactory = maskFactory
+        val builder = PeerConnectionFactory.builder()
             .setVideoEncoderFactory(encoder)
             .setVideoDecoderFactory(decoder)
-            .createPeerConnectionFactory()
+        val created = maskFactory.applyTo(builder).createPeerConnectionFactory()
         factory = created
         return created
     }
@@ -647,6 +682,7 @@ class CallManager(
         elapsedJob?.cancel()
         elapsedJob = null
         stopRinging()
+        IncomingCallRinger.stop()
         stopForeground()
         releaseAudioFocus()
         runCatching { capturer?.stopCapture() }
@@ -676,6 +712,8 @@ class CallManager(
 
     fun release() {
         cleanup()
+        runCatching { voiceMaskFactory?.release() }
+        voiceMaskFactory = null
         runCatching { factory?.dispose() }
         factory = null
         runCatching { eglBase?.release() }

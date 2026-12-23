@@ -1,17 +1,24 @@
 package com.aegischat.app
 
 import android.app.Application
+import android.content.ComponentName
+import android.content.pm.PackageManager
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.aegischat.app.data.local.PreUnlockData
 import com.aegischat.app.data.session.SessionData
 import com.aegischat.app.data.session.UnlockResult
+import com.aegischat.app.domain.DeadManOption
+import com.aegischat.app.domain.DeadManPolicy
 import com.aegischat.app.domain.LockState
 import com.aegischat.app.domain.LockStateMachine
 import com.aegischat.app.domain.LockoutPolicy
 import com.aegischat.app.domain.PublicSettings
+import com.aegischat.app.domain.SecurityPolicy
+import com.aegischat.app.notifications.DeadManWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,9 +40,12 @@ data class AppUiState(
     val publicSettings: PublicSettings = PublicSettings(),
     val biometricAvailable: Boolean = false,
     val showBiometricOffer: Boolean = false,
+    val showOnboarding: Boolean = false,
     val suppressLock: Boolean = false,
     val globalMessage: String? = null,
     val deepLink: DeepLink? = null,
+    val pendingShareText: String? = null,
+    val fullScreenAllowed: Boolean = true,
 )
 
 sealed class PasscodeUnlockResult {
@@ -53,11 +63,13 @@ class AppViewModel(
     private val vault = container.vault
     private val repository = container.repository
     private val api = container.api
+    private val preUnlock = container.preUnlock
 
     private val _state = MutableStateFlow(
         AppUiState(
             savedIdentifier = settings.savedIdentifier,
             biometricAvailable = isBiometricAvailable(),
+            fullScreenAllowed = container.notifications.canUseFullScreenIntent(),
         ),
     )
     val state: StateFlow<AppUiState> = _state
@@ -75,10 +87,26 @@ class AppViewModel(
         api.onUnauthorized = { onUnauthorized() }
         repository.onUnauthorized = { onUnauthorized() }
         val initial = stateMachine.initial()
-        _state.value = _state.value.copy(lockState = initial)
+        val storedNotice = settings.globalNotice
+        if (!storedNotice.isNullOrBlank()) settings.globalNotice = null
+        _state.value = _state.value.copy(
+            lockState = initial,
+            globalMessage = storedNotice,
+            fullScreenAllowed = container.notifications.canUseFullScreenIntent(),
+        )
         viewModelScope.launch(Dispatchers.IO) {
             val public = runCatching { api.publicSettings() }.getOrDefault(PublicSettings())
             _state.value = _state.value.copy(publicSettings = public)
+            // Dead-Man's switch check on cold start (works even if vault is locked).
+            val pre = runCatching { preUnlock.load() }.getOrDefault(PreUnlockData())
+            val option = DeadManOption.fromHours(pre.deadManHours)
+            if (DeadManPolicy.isExpired(option, pre.lastActivityMs, System.currentTimeMillis())) {
+                wipeLocalAndLogout("Sitzung aus Sicherheitsgründen beendet.")
+                return@launch
+            }
+            if (option != DeadManOption.OFF) DeadManWorker.schedule(app, true)
+            // Sync pre-unlock FCM token if needed.
+            if (pre.fcmToken != null && settings.fcmToken == null) settings.fcmToken = pre.fcmToken
         }
     }
 
@@ -118,7 +146,10 @@ class AppViewModel(
             return
         }
         viewModelScope.launch {
-            val created = vault.createVault(passcode, session)
+            val accountPassword = session.accountPassword
+            val created = withContext(Dispatchers.IO) {
+                vault.createVault(passcode, session.copy(accountPassword = null), accountPassword)
+            }
             if (!created) {
                 _state.value = _state.value.copy(globalMessage = "Sperre konnte nicht eingerichtet werden.")
                 onDone(false)
@@ -128,17 +159,42 @@ class AppViewModel(
             settings.failedAttempts = 0
             settings.lastFailureAt = 0L
             settings.setBiometricEnabled(false)
-            repository.applySession(session)
+            withContext(Dispatchers.IO) {
+                preUnlock.update {
+                    it.copy(
+                        hasVault = true,
+                        fcmToken = settings.fcmToken ?: it.fcmToken,
+                        lastActivityMs = System.currentTimeMillis(),
+                    )
+                }
+            }
+            val cleanSession = session.copy(accountPassword = null)
+            repository.applySession(cleanSession)
             val available = isBiometricAvailable()
+            val showOnboarding = !settings.onboardedV1.value
             _state.value = _state.value.copy(
                 lockState = LockState.Unlocked,
-                session = session,
+                session = cleanSession,
                 biometricAvailable = available,
-                showBiometricOffer = available,
+                showBiometricOffer = available && !showOnboarding,
+                showOnboarding = showOnboarding,
+                fullScreenAllowed = container.notifications.canUseFullScreenIntent(),
             )
-            startSessionWork(session)
+            startSessionWork(cleanSession)
             onDone(true)
         }
+    }
+
+    fun completeOnboarding() {
+        settings.setOnboardedV1(true)
+        _state.value = _state.value.copy(
+            showOnboarding = false,
+            showBiometricOffer = _state.value.biometricAvailable,
+        )
+    }
+
+    fun restartOnboarding() {
+        _state.value = _state.value.copy(showOnboarding = true)
     }
 
     fun dismissBiometricOffer() {
@@ -167,17 +223,9 @@ class AppViewModel(
                     onUnlocked(result.session)
                     onResult(PasscodeUnlockResult.Success)
                 }
-                is UnlockResult.WrongPasscode -> {
-                    settings.failedAttempts = settings.failedAttempts + 1
-                    settings.lastFailureAt = System.currentTimeMillis()
-                    val lock = remainingLockoutMs()
-                    onResult(PasscodeUnlockResult.Wrong(lock))
-                }
+                is UnlockResult.WrongPasscode -> failUnlock(onResult)
                 is UnlockResult.NoVault -> {
-                    _state.value = _state.value.copy(
-                        lockState = LockState.LoggedOut,
-                        session = null,
-                    )
+                    _state.value = _state.value.copy(lockState = LockState.LoggedOut, session = null)
                     onResult(PasscodeUnlockResult.Error("Keine gespeicherte Anmeldung gefunden."))
                 }
                 is UnlockResult.Error -> onResult(PasscodeUnlockResult.Error(result.message))
@@ -186,18 +234,60 @@ class AppViewModel(
         }
     }
 
+    private fun failUnlock(onResult: (PasscodeUnlockResult) -> Unit) {
+        settings.failedAttempts = settings.failedAttempts + 1
+        settings.lastFailureAt = System.currentTimeMillis()
+        onResult(PasscodeUnlockResult.Wrong(remainingLockoutMs()))
+    }
+
+    /** Lock screen "Mit Passwort entsperren": panic verifier first, then account-password wrap. */
+    fun submitAccountPassword(password: String, onResult: (PasscodeUnlockResult) -> Unit = {}) {
+        val remaining = remainingLockoutMs()
+        if (remaining > 0) {
+            onResult(PasscodeUnlockResult.LockedOut(remaining))
+            return
+        }
+        viewModelScope.launch {
+            val pre = runCatching { withContext(Dispatchers.IO) { preUnlock.load() } }.getOrDefault(PreUnlockData())
+            if (pre.panicVerifier?.matches(password) == true) {
+                wipeLocalAndLogout("Anmeldung fehlgeschlagen. Bitte Zugangsdaten prüfen.")
+                onResult(PasscodeUnlockResult.Error("Anmeldung fehlgeschlagen. Bitte Zugangsdaten prüfen."))
+                return@launch
+            }
+            when (val result = vault.unlockWithAccountPassword(password)) {
+                is UnlockResult.Success -> {
+                    settings.failedAttempts = 0
+                    settings.lastFailureAt = 0L
+                    onUnlocked(result.session)
+                    onResult(PasscodeUnlockResult.Success)
+                }
+                is UnlockResult.WrongPasscode -> failUnlock(onResult)
+                else -> failUnlock(onResult)
+            }
+        }
+    }
+
     fun onUnlocked(session: SessionData) {
         settings.failedAttempts = 0
         settings.lastFailureAt = 0L
-        repository.applySession(session)
+        val clean = session.copy(accountPassword = null)
+        repository.applySession(clean)
+        viewModelScope.launch(Dispatchers.IO) {
+            preUnlock.update {
+                it.copy(hasVault = true, lastActivityMs = System.currentTimeMillis())
+            }
+        }
         _state.value = _state.value.copy(
             lockState = LockState.Unlocked,
-            session = session,
-            savedIdentifier = session.username.ifBlank { session.mainNumber },
+            session = clean,
+            savedIdentifier = clean.username.ifBlank { clean.mainNumber },
             showBiometricOffer = false,
             globalMessage = null,
+            showOnboarding = false,
+            fullScreenAllowed = container.notifications.canUseFullScreenIntent(),
         )
-        startSessionWork(session)
+        markActivity()
+        startSessionWork(clean)
         pendingDeepLink?.let { link ->
             pendingDeepLink = null
             _state.value = _state.value.copy(deepLink = link)
@@ -213,8 +303,12 @@ class AppViewModel(
             runCatching { repository.syncPending() }
             runCatching { repository.startRealtime(container.appScope) }
             if (settings.pushEnabled.value) {
-                settings.fcmToken?.takeIf { it.isNotBlank() }?.let { token ->
-                    runCatching { repository.registerPushToken(token) }
+                val fresh = runCatching { com.aegischat.app.notifications.PushTokenManager.fetchToken(container.appContext) }.getOrNull()
+                val token = fresh ?: settings.fcmToken ?: preUnlock.load().fcmToken
+                token?.takeIf { it.isNotBlank() }?.let { t ->
+                    settings.fcmToken = t
+                    preUnlock.update { it.copy(fcmToken = t) }
+                    runCatching { repository.registerPushToken(t) }
                 }
             }
             runCatching { container.callManager.onResume() }
@@ -283,6 +377,121 @@ class AppViewModel(
         }
     }
 
+    // ------------------------------------------------------------ panic / dead man / emergency
+
+    fun setPanicPassword(currentAccountPassword: String, newPanic: String, onResult: (Boolean, String?) -> Unit) {
+        if (newPanic.length < SecurityPolicy.MIN_PASSWORD_LENGTH) {
+            onResult(false, "Das Panik-Passwort muss mindestens 6 Zeichen lang sein.")
+            return
+        }
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                val verified = vault.unlockWithAccountPassword(currentAccountPassword) is UnlockResult.Success
+                if (!verified) return@withContext false to "Aktuelles Kontopasswort ist falsch."
+                if (newPanic == currentAccountPassword) return@withContext false to "Panik-Passwort muss sich vom Kontopasswort unterscheiden."
+                if (vault.exists() && vault.unlockWithPasscode(newPanic) != null) {
+                    return@withContext false to "Panik-Passwort darf nicht dem App-Passcode entsprechen."
+                }
+                val verifier = SecurityPolicy.createPanicVerifier(newPanic)
+                preUnlock.update { it.copy(panicVerifier = verifier) }
+                true to null
+            }
+            onResult(ok.first, ok.second)
+        }
+    }
+
+    fun removePanicPassword(onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { preUnlock.update { it.copy(panicVerifier = null) } }
+            onResult(true)
+        }
+    }
+
+    fun isPanicConfigured(): Boolean = runCatching { preUnlock.load().panicVerifier != null }.getOrDefault(false)
+
+    fun setDeadManOption(option: DeadManOption) {
+        viewModelScope.launch(Dispatchers.IO) {
+            preUnlock.update {
+                it.copy(
+                    deadManHours = if (option == DeadManOption.OFF) 0 else option.hours,
+                    lastActivityMs = if (option == DeadManOption.OFF) it.lastActivityMs else System.currentTimeMillis(),
+                )
+            }
+            DeadManWorker.schedule(app, option != DeadManOption.OFF)
+        }
+    }
+
+    fun deadManOption(): DeadManOption =
+        DeadManOption.fromHours(runCatching { preUnlock.load().deadManHours }.getOrDefault(0))
+
+    fun markActivity() {
+        if (_state.value.lockState != LockState.Unlocked) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val pre = runCatching { preUnlock.load() }.getOrDefault(PreUnlockData())
+            if (pre.deadManHours <= 0) return@launch
+            val now = System.currentTimeMillis()
+            if (DeadManPolicy.shouldUpdateActivity(pre.lastActivityMs, now)) {
+                preUnlock.update { it.copy(lastActivityMs = now) }
+            }
+        }
+    }
+
+    fun emergencyLock(onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            wipeLocalAndLogout("Notfall-Sperre: Alle lokalen Daten wurden gelöscht.")
+            onDone()
+        }
+    }
+
+    private suspend fun wipeLocalAndLogout(notice: String?) {
+        val identifier = _state.value.session?.username?.takeIf { it.isNotBlank() }
+            ?: _state.value.session?.mainNumber
+            ?: settings.savedIdentifier
+        if (!identifier.isNullOrBlank()) settings.savedIdentifier = identifier
+        withContext(Dispatchers.IO) {
+            SquallApp.wipeLocalState(app, notice, deletePushToken = true)
+            // wipeLocalState stores the notice in preferences; we also show it in the current state.
+            settings.globalNotice = null
+            repository.applySession(null)
+            if (!identifier.isNullOrBlank()) settings.savedIdentifier = identifier
+        }
+        _state.value = _state.value.copy(
+            lockState = LockState.LoggedOut,
+            session = null,
+            savedIdentifier = identifier,
+            showBiometricOffer = false,
+            showOnboarding = false,
+            deepLink = null,
+            globalMessage = notice,
+        )
+    }
+
+    // ------------------------------------------------------------ stealth
+
+    fun applyStealthMode(mode: String) {
+        settings.setStealthMode(mode)
+        val pm = app.packageManager
+        val aliases = listOf(
+            "off" to "com.aegischat.app.LauncherSquall",
+            "calculator" to "com.aegischat.app.LauncherCalculator",
+            "notes" to "com.aegischat.app.LauncherNotes",
+        )
+        for ((key, name) in aliases) {
+            val state = if (key == mode) {
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            } else {
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            }
+            runCatching {
+                app.packageManager.setComponentEnabledSetting(
+                    ComponentName(app.packageName, name),
+                    state,
+                    PackageManager.DONT_KILL_APP,
+                )
+            }
+        }
+    }
+
     // ------------------------------------------------------------ lock / lifecycle
 
     fun setSuppressLock(suppress: Boolean) {
@@ -323,6 +532,9 @@ class AppViewModel(
             withContext(Dispatchers.IO) {
                 runCatching { repository.logout(deletePush = true) }
                 runCatching { vault.clearAll() }
+                runCatching { preUnlock.clear() }
+                runCatching { container.notifications.cancelAll() }
+                runCatching { DeadManWorker.schedule(app, false) }
                 repository.applySession(null)
                 settings.setBiometricEnabled(false)
             }
@@ -335,6 +547,7 @@ class AppViewModel(
                 session = null,
                 savedIdentifier = identifier,
                 showBiometricOffer = false,
+                showOnboarding = false,
                 deepLink = null,
             )
         }
@@ -350,6 +563,9 @@ class AppViewModel(
                 runCatching { repository.stopRealtime() }
                 runCatching { repository.clearLocalData() }
                 runCatching { vault.clearAll() }
+                runCatching { preUnlock.clear() }
+                runCatching { container.notifications.cancelAll() }
+                runCatching { DeadManWorker.schedule(app, false) }
                 repository.applySession(null)
                 settings.setBiometricEnabled(false)
             }
@@ -358,6 +574,7 @@ class AppViewModel(
                 session = null,
                 savedIdentifier = identifier,
                 showBiometricOffer = false,
+                showOnboarding = false,
                 deepLink = null,
                 globalMessage = null,
             )
@@ -380,6 +597,8 @@ class AppViewModel(
                 runCatching { repository.stopRealtime() }
                 runCatching { repository.clearLocalData() }
                 runCatching { vault.clearAll() }
+                runCatching { preUnlock.clear() }
+                runCatching { container.notifications.cancelAll() }
                 repository.applySession(null)
                 settings.setBiometricEnabled(false)
                 if (!identifier.isNullOrBlank()) settings.savedIdentifier = identifier
@@ -425,9 +644,17 @@ class AppViewModel(
         updateSession { it.copy(pushEnabled = enabled) }
         viewModelScope.launch(Dispatchers.IO) {
             if (enabled) {
-                settings.fcmToken?.takeIf { it.isNotBlank() }?.let { repository.registerPushToken(it) }
+                val fresh = runCatching { com.aegischat.app.notifications.PushTokenManager.fetchToken(container.appContext) }.getOrNull()
+                val token = fresh ?: settings.fcmToken ?: preUnlock.load().fcmToken
+                if (!token.isNullOrBlank()) {
+                    settings.fcmToken = token
+                    preUnlock.update { it.copy(fcmToken = token) }
+                    repository.registerPushToken(token)
+                }
             } else {
                 runCatching { repository.unregisterPushToken() }
+                preUnlock.update { it.copy(fcmToken = null) }
+                container.notifications.cancelAll()
             }
         }
     }
@@ -454,6 +681,23 @@ class AppViewModel(
         } else {
             pendingDeepLink = link
         }
+    }
+
+    fun onAppLink(link: DeepLink) {
+        if (_state.value.lockState == LockState.Unlocked) {
+            _state.value = _state.value.copy(deepLink = link)
+        } else {
+            pendingDeepLink = link
+        }
+    }
+
+    fun onShareText(text: String?) {
+        if (text.isNullOrBlank()) return
+        _state.value = _state.value.copy(pendingShareText = text)
+    }
+
+    fun consumeSharedText() {
+        _state.value = _state.value.copy(pendingShareText = null)
     }
 
     fun consumeDeepLink() {

@@ -15,6 +15,11 @@ data class VaultRecord(
     val bioCtB64: String? = null,
     val payloadIvB64: String,
     val payloadCtB64: String,
+    // Third wrap: DEK additionally wrapped with a key derived from the account password.
+    // The password itself is never stored.
+    val acctSaltB64: String? = null,
+    val acctIvB64: String? = null,
+    val acctCtB64: String? = null,
 )
 
 /**
@@ -32,7 +37,12 @@ object VaultCrypto {
     fun isValidPasscode(passcode: String): Boolean =
         passcode.length == PASSCODE_LENGTH && passcode.all { it.isDigit() }
 
-    fun create(payload: String, passcode: String, dek: ByteArray = CryptoEngine.randomBytes(32)): CreatedVault {
+    fun create(
+        payload: String,
+        passcode: String,
+        dek: ByteArray = CryptoEngine.randomBytes(32),
+        accountPassword: String? = null,
+    ): CreatedVault {
         require(isValidPasscode(passcode)) { "Passcode muss aus 6 Ziffern bestehen" }
         val verifierSalt = CryptoEngine.randomBytes(16)
         val verifierHash = CryptoEngine.pbkdf2Sha256(
@@ -42,7 +52,7 @@ object VaultCrypto {
         val passKey = CryptoEngine.derivePasscodeKey(passcode, passSalt)
         val passWrap = CryptoEngine.wrapKey(dek, passKey)
         val payloadData = CryptoEngine.encryptVaultData(payload.toByteArray(Charsets.UTF_8), dek)
-        val record = VaultRecord(
+        var record = VaultRecord(
             verifierSaltB64 = CryptoEngine.b64(verifierSalt),
             verifierHashB64 = CryptoEngine.b64(verifierHash),
             passSaltB64 = CryptoEngine.b64(passSalt),
@@ -51,7 +61,39 @@ object VaultCrypto {
             payloadIvB64 = payloadData.ivB64,
             payloadCtB64 = payloadData.ciphertextB64,
         )
+        if (!accountPassword.isNullOrEmpty()) {
+            record = withAccountWrap(record, dek, accountPassword)
+        }
         return CreatedVault(record, dek)
+    }
+
+    fun hasAccountWrap(record: VaultRecord): Boolean =
+        !record.acctSaltB64.isNullOrBlank() && !record.acctIvB64.isNullOrBlank() && !record.acctCtB64.isNullOrBlank()
+
+    fun withAccountWrap(record: VaultRecord, dek: ByteArray, accountPassword: String): VaultRecord {
+        val salt = CryptoEngine.randomBytes(16)
+        val key = CryptoEngine.derivePasscodeKey(accountPassword, salt)
+        val wrap = CryptoEngine.wrapKey(dek, key)
+        return record.copy(
+            acctSaltB64 = CryptoEngine.b64(salt),
+            acctIvB64 = wrap.ivB64,
+            acctCtB64 = wrap.ciphertextB64,
+        )
+    }
+
+    /** Returns the DEK if the account password matches wrap 3, otherwise null. */
+    fun unwrapWithAccountPassword(record: VaultRecord, accountPassword: String): ByteArray? {
+        if (!hasAccountWrap(record)) return null
+        return try {
+            val salt = CryptoEngine.unb64(record.acctSaltB64!!)
+            val key = CryptoEngine.derivePasscodeKey(accountPassword, salt)
+            CryptoEngine.unwrapKey(
+                CryptoEngine.VaultCipherData(record.acctIvB64!!, record.acctCtB64!!),
+                key,
+            )
+        } catch (e: Exception) {
+            null
+        }
     }
 
     /** Returns the DEK if the passcode is correct, otherwise null. Constant-time verifier comparison. */
