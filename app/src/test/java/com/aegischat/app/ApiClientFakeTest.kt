@@ -2,6 +2,7 @@ package com.aegischat.app
 
 import com.aegischat.app.data.api.ApiClient
 import com.aegischat.app.data.api.ApiException
+import com.aegischat.app.data.api.SessionRevokedException
 import com.aegischat.app.data.api.UnauthorizedException
 import com.aegischat.app.data.crypto.CryptoEngine
 import com.sun.net.httpserver.HttpServer
@@ -59,6 +60,12 @@ class ApiClientFakeTest {
                 path == "/api/messages/pending" -> 200 to """{"messages":[]}"""
                 path == "/api/error" -> 400 to """{"error":"Ungültige Anfrage"}"""
                 path == "/api/unauthorized" -> 401 to """{"error":"unauthorized"}"""
+                path == "/api/forbidden" -> 403 to """{"error":"forbidden"}"""
+                path == "/api/revoked" -> 400 to """{"error":"session_revoked"}"""
+                path == "/api/ws-ticket" -> 200 to """{"ticket":"ticket-123"}"""
+                path == "/api/turn-credentials" -> 200 to """{"iceServers":[{"urls":["turn:turn.squall.test:3478"],"username":"u","credential":"c"}],"relayRecommended":true}"""
+                path == "/api/avatar" -> 200 to """{"avatar_url":"/api/avatars/u1"}"""
+                path == "/api/avatars/u1" -> 200 to """avatar-bytes"""
                 else -> 404 to """{"error":"not found"}"""
             }
             val bytes = response.toByteArray(Charsets.UTF_8)
@@ -147,6 +154,70 @@ class ApiClientFakeTest {
         // Bob can derive the same key from his private key and Alice's public key
         val bobShared = CryptoEngine.deriveSharedKey(bob.privateJwkJson, alice.publicKeyB64)
         assertEquals("Hallo Bob", CryptoEngine.decryptPayload(encryptedBack, bobShared))
+    }
+
+    @Test
+    fun sessionRevokedOnForbiddenOrEventLogsOut() {
+        api.tokenProvider = { "expired" }
+        try {
+            api.requestForTest("/api/revoked")
+            fail("expected SessionRevokedException")
+        } catch (e: SessionRevokedException) {
+            assertEquals("session_revoked", e.serverError)
+        }
+        val before = unauthorizedCalls
+        try {
+            api.requestForTest("/api/forbidden")
+            fail("expected UnauthorizedException")
+        } catch (e: UnauthorizedException) {
+            assertEquals(403, e.statusCode)
+            assertEquals(before + 1, unauthorizedCalls)
+        }
+    }
+
+    @Test
+    fun wsTicketAndTurnCredentialsUseAuthenticatedEndpoints() {
+        api.tokenProvider = { "token-abc" }
+        assertEquals("ticket-123", api.createWsTicket())
+        assertEquals("/api/ws-ticket", lastPath.get())
+        assertEquals("Bearer token-abc", lastAuth.get())
+        val turn = api.turnCredentials()
+        assertEquals(1, turn.iceServers.size)
+        assertEquals(listOf("turn:turn.squall.test:3478"), turn.iceServers[0].urls)
+        assertEquals("u", turn.iceServers[0].username)
+        assertEquals("c", turn.iceServers[0].credential)
+        assertTrue(turn.relayRecommended)
+        assertEquals("Bearer token-abc", lastAuth.get())
+    }
+
+    @Test
+    fun avatarUploadAndAuthenticatedDownload() {
+        api.tokenProvider = { "token-abc" }
+        val url = api.uploadAvatar(ByteArray(100) { 1 }, "image/png")
+        assertEquals("/api/avatars/u1", url)
+        assertEquals("POST", lastMethod.get())
+        assertEquals("Bearer token-abc", lastAuth.get())
+        try {
+            api.uploadAvatar(ByteArray(512 * 1024 + 1), "image/png")
+            fail("expected ApiException for oversized avatar")
+        } catch (e: ApiException) {
+            assertTrue(e.message.contains("512"))
+        }
+        try {
+            api.uploadAvatar(ByteArray(10), "application/octet-stream")
+            fail("expected ApiException for non-image")
+        } catch (e: ApiException) {
+            assertTrue(e.message.contains("Bild"))
+        }
+        val bytes = api.downloadAvatarPath("/api/avatars/u1")
+        assertEquals("avatar-bytes", bytes.toString(Charsets.UTF_8))
+        assertEquals("Bearer token-abc", lastAuth.get())
+        try {
+            api.downloadAvatarPath("https://evil.example/a.png")
+            fail("expected ApiException for external avatar")
+        } catch (e: ApiException) {
+            assertTrue(e.message.contains("Avatar"))
+        }
     }
 
     @Test

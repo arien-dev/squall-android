@@ -112,8 +112,12 @@ class SupportViewModel(private val container: AppContainer) : ViewModel() {
         }
         _state.value = s.copy(createBusy = true, createError = null)
         viewModelScope.launch {
+            val cat = category.trim().takeIf { it.isNotBlank() }
             val result = withContext(Dispatchers.IO) {
-                runCatching { api.createSupportTicket(subj, msg, category.trim().takeIf { it.isNotBlank() }) }
+                runCatching {
+                    val encrypted = container.repository.encryptSupportTicketPayload(subj, cat, msg)
+                    api.createSupportTicket(subj, msg, cat, encryptedPayload = encrypted)
+                }
             }
             result.onSuccess { created ->
                 _state.value = _state.value.copy(createBusy = false, showCreate = false, createError = null)

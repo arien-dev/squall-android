@@ -56,7 +56,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 @Composable
-fun AdminScreen(viewModel: AdminViewModel, onBack: () -> Unit, onOpenChat: (String) -> Unit) {
+fun AdminScreen(viewModel: AdminViewModel, onBack: () -> Unit) {
     val colors = SquallThemeTokens.colors
     val state by viewModel.state.collectAsState()
     val context = LocalContext.current
@@ -91,7 +91,7 @@ fun AdminScreen(viewModel: AdminViewModel, onBack: () -> Unit, onOpenChat: (Stri
                 1 -> InvitesTab(state, viewModel, context)
                 2 -> SystemTab(state, viewModel)
                 3 -> UsersTab(state, viewModel)
-                else -> TicketsTab(state, viewModel, onOpenChat)
+                else -> TicketsTab(state, viewModel)
             }
         }
     }
@@ -277,7 +277,7 @@ private fun UsersTab(state: AdminUiState, viewModel: AdminViewModel) {
 private fun viewModelOwnNumber(viewModel: AdminViewModel): String = viewModel.ownNumber
 
 @Composable
-private fun TicketsTab(state: AdminUiState, viewModel: AdminViewModel, onOpenChat: (String) -> Unit) {
+private fun TicketsTab(state: AdminUiState, viewModel: AdminViewModel) {
     val colors = SquallThemeTokens.colors
     var selected by remember { mutableStateOf<AdminSupportTicket?>(null) }
     var reply by remember { mutableStateOf("") }
@@ -287,23 +287,21 @@ private fun TicketsTab(state: AdminUiState, viewModel: AdminViewModel, onOpenCha
                 Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(ticket.subject ?: "Ticket", color = colors.text, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        Text(ticket.status, color = colors.accent, fontSize = 12.sp)
+                        Text(ticket.effectiveStatus, color = colors.accent, fontSize = 12.sp)
                     }
-                    Text("Nutzer: ${ticket.userNumber ?: ticket.username ?: "?"} · ${ticket.category ?: ""}", color = colors.secondary, fontSize = 12.sp)
-                    if (!ticket.message.isNullOrBlank()) Text(ticket.message ?: "", color = colors.text, fontSize = 14.sp)
+                    Text("Ticket-Ref: ${ticket.displayRef} · ${ticket.category ?: ""}", color = colors.secondary, fontSize = 12.sp)
+                    val content = ticket.message?.takeIf { it.isNotBlank() } ?: ticket.ciphertext?.takeIf { it.isNotBlank() }?.let { "[Ende-zu-Ende-verschlüsselt]" }
+                    if (!content.isNullOrBlank()) Text(content, color = colors.text, fontSize = 14.sp)
                     ThinDivider()
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("open" to "Offen", "in_progress" to "In Bearbeitung", "resolved" to "Gelöst").forEach { (value, label) ->
-                            TextButton(onClick = { viewModel.updateTicket(ticket.effectiveId, value, null) }) {
-                                Text(label, fontSize = 12.sp, color = if (ticket.status == value) colors.accent else colors.secondary)
+                            TextButton(onClick = { viewModel.updateTicket(ticket.effectiveId, ticket.displayRef, value, null) }) {
+                                Text(label, fontSize = 12.sp, color = if (ticket.effectiveStatus == value) colors.accent else colors.secondary)
                             }
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = { selected = ticket; reply = "" }) { Text("Antworten", color = colors.accent) }
-                        if (!ticket.userNumber.isNullOrBlank()) {
-                            TextButton(onClick = { onOpenChat(ticket.userNumber!!) }) { Text("Chat öffnen", color = colors.accent) }
-                        }
                     }
                 }
             }
@@ -322,11 +320,9 @@ private fun TicketsTab(state: AdminUiState, viewModel: AdminViewModel, onOpenCha
             },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.updateTicket(ticket.effectiveId, "in_progress", reply.trim().takeIf { it.isNotBlank() })
-                    val number = ticket.userNumber
+                    viewModel.updateTicket(ticket.effectiveId, ticket.displayRef, "in_progress", reply.trim().takeIf { it.isNotBlank() })
                     selected = null
-                    if (!number.isNullOrBlank()) onOpenChat(number)
-                }) { Text("Senden & Chat öffnen") }
+                }) { Text("Senden") }
             },
             dismissButton = { TextButton(onClick = { selected = null }) { Text("Abbrechen") } },
         )

@@ -45,6 +45,9 @@ data class AdminSetting(val key: String = "", val value: String = "")
 data class AdminSupportTicket(
     val id: String = "",
     @SerialName("ticket_id") val ticketId: String? = null,
+    @SerialName("ticket_ref") val ticketRef: String? = null,
+    @SerialName("ticket_status") val ticketStatus: String? = null,
+    val ciphertext: String? = null,
     @SerialName("user_number") val userNumber: String? = null,
     val username: String? = null,
     val subject: String? = null,
@@ -54,7 +57,9 @@ data class AdminSupportTicket(
     @SerialName("created_at") val createdAt: JsonElement? = null,
     @SerialName("updated_at") val updatedAt: JsonElement? = null,
 ) {
-    val effectiveId: String get() = ticketId?.takeIf { it.isNotBlank() } ?: id
+    val effectiveId: String get() = ticketId?.takeIf { it.isNotBlank() } ?: ticketRef?.takeIf { it.isNotBlank() } ?: id
+    val displayRef: String get() = ticketRef?.takeIf { it.isNotBlank() } ?: effectiveId
+    val effectiveStatus: String get() = ticketStatus?.takeIf { it.isNotBlank() } ?: status
     val createdMillis: Long get() = Timestamp.parse(createdAt) ?: 0L
     val updatedMillis: Long get() = Timestamp.parse(updatedAt) ?: createdMillis
 }
@@ -77,14 +82,6 @@ data class GeoResult(
     val lon: Double = 0.0,
     @SerialName("display_name") val displayName: String? = null,
     val name: String? = null,
-)
-
-@Serializable
-data class PasskeyInfo(
-    val id: String = "",
-    val name: String? = null,
-    @SerialName("created_at") val createdAt: JsonElement? = null,
-    @SerialName("last_used_at") val lastUsedAt: JsonElement? = null,
 )
 
 object AdminParser {

@@ -83,6 +83,9 @@ data class AuthResponse(
     val user: User = User(),
     val profile: Profile = Profile(),
     @SerialName("access_token") val accessToken: String = "",
+    @SerialName("expires_in") val expiresIn: Long? = null,
+    @SerialName("expires_at") val expiresAt: JsonElement? = null,
+    @SerialName("token_expires_at") val tokenExpiresAt: String? = null,
 )
 
 @Serializable

@@ -94,20 +94,24 @@ class NotificationHelper(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun showMessageNotification(
-        title: String,
-        body: String,
-        chatNumber: String?,
-        roomId: String?,
-        messageId: String?,
+        title: String = "SQUALL",
+        body: String = "Neue Nachricht",
+        chatNumber: String? = null,
+        roomId: String? = null,
+        messageId: String? = null,
         support: Boolean = false,
     ) {
         if (!canPostNotifications()) return
         ensureChannels()
-        val intent = if (support) {
-            MainActivity.intentForNotification(context, type = "support", chatNumber = null, roomId = null, messageId = messageId)
-        } else {
-            MainActivity.intentForNotification(context, type = "message", chatNumber = chatNumber, roomId = roomId, messageId = messageId)
-        }
+        // Notification content and extras are always generic/privacy-preserving.
+        val safeTitle = "SQUALL"
+        val safeBody = "Neue Nachricht"
+        val intent = MainActivity.intentForNotification(
+            context = context,
+            type = if (support) "support" else "message",
+            roomId = if (support) null else roomId,
+            messageId = messageId,
+        )
         val pending = PendingIntent.getActivity(
             context,
             Random.nextInt(100000),
@@ -116,9 +120,8 @@ class NotificationHelper(private val context: Context) {
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
             .setSmallIcon(R.drawable.ic_stat_aegis)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentTitle(safeTitle)
+            .setContentText(safeBody)
             .setAutoCancel(true)
             .setContentIntent(pending)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
@@ -135,7 +138,8 @@ class NotificationHelper(private val context: Context) {
         roomId: String?,
         senderName: String?,
     ): PendingIntent {
-        val intent = CallActivity.intent(context, action, messageId, chatNumber, roomId, senderName)
+        // Never put sender names, chat numbers or room ids from callers into notification extras.
+        val intent = CallActivity.intent(context, action, messageId, null, null, null)
         return PendingIntent.getActivity(
             context,
             requestCode,
@@ -150,10 +154,10 @@ class NotificationHelper(private val context: Context) {
         roomId: String?,
         senderName: String?,
     ): Notification {
-        val displayName = senderName?.takeIf { it.isNotBlank() } ?: "Eingehender Anruf"
-        val decline = callPendingIntent(1, CallActivity.ACTION_DECLINE, messageId, chatNumber, roomId, senderName)
-        val answer = callPendingIntent(2, CallActivity.ACTION_ANSWER, messageId, chatNumber, roomId, senderName)
-        val open = callPendingIntent(3, CallActivity.ACTION_OPEN, messageId, chatNumber, roomId, senderName)
+        val displayName = "Eingehender Anruf"
+        val decline = callPendingIntent(1, CallActivity.ACTION_DECLINE, messageId, null, roomId, null)
+        val answer = callPendingIntent(2, CallActivity.ACTION_ANSWER, messageId, null, roomId, null)
+        val open = callPendingIntent(3, CallActivity.ACTION_OPEN, messageId, null, roomId, null)
         val builder = NotificationCompat.Builder(context, CHANNEL_CALLS)
             .setSmallIcon(R.drawable.ic_stat_aegis)
             .setContentTitle(displayName)
@@ -186,14 +190,14 @@ class NotificationHelper(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun showIncomingCallNotification(
         messageId: String?,
-        chatNumber: String?,
         roomId: String?,
-        senderName: String?,
+        chatNumber: String? = null,
+        senderName: String? = null,
     ): Boolean {
         if (!canPostNotifications()) return false
         ensureChannels()
-        val notification = buildIncomingCallNotification(messageId, chatNumber, roomId, senderName)
-        val tag = messageId ?: "call-${chatNumber ?: "unknown"}"
+        val notification = buildIncomingCallNotification(messageId, null, roomId, null)
+        val tag = messageId ?: "call-${roomId ?: "unknown"}"
         val id = tag.hashCode()
         NotificationManagerCompat.from(context).notify(tag, id, notification)
         return true
@@ -205,10 +209,10 @@ class NotificationHelper(private val context: Context) {
         if (!canPostNotifications()) return
         ensureChannels()
         val hangup = callPendingIntent(4, CallActivity.ACTION_HANGUP, null, null, null, null)
-        val open = callPendingIntent(5, CallActivity.ACTION_OPEN, null, null, null, displayName)
+        val open = callPendingIntent(5, CallActivity.ACTION_OPEN, null, null, null, null)
         val builder = NotificationCompat.Builder(context, CHANNEL_CALL_UI)
             .setSmallIcon(R.drawable.ic_stat_aegis)
-            .setContentTitle(displayName.ifBlank { "Anruf" })
+            .setContentTitle("Eingehender Anruf")
             .setContentText(if (callType == "video") "Videoanruf" else "Sprachanruf")
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -218,7 +222,7 @@ class NotificationHelper(private val context: Context) {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(open)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val person = Person.Builder().setName(displayName.ifBlank { "Anruf" }).setImportant(true).build()
+            val person = Person.Builder().setName("Anruf").setImportant(true).build()
             builder.setStyle(NotificationCompat.CallStyle.forOngoingCall(person, hangup))
         } else {
             builder.addAction(R.drawable.ic_stat_aegis, "Auflegen", hangup)
@@ -272,7 +276,7 @@ class NotificationHelper(private val context: Context) {
     fun showTestNotification() {
         if (!canPostNotifications()) return
         ensureChannels()
-        val intent = MainActivity.intentForNotification(context, type = "message", chatNumber = null, roomId = null, messageId = null)
+        val intent = MainActivity.intentForNotification(context, type = "message", roomId = null, messageId = null)
         val pending = PendingIntent.getActivity(
             context,
             Random.nextInt(100000),
@@ -299,7 +303,7 @@ class NotificationHelper(private val context: Context) {
             manager.cancel(TAG_BADGE, ID_BADGE)
             return
         }
-        val intent = MainActivity.intentForNotification(context, type = "message", chatNumber = null, roomId = null, messageId = null)
+        val intent = MainActivity.intentForNotification(context, type = "message", roomId = null, messageId = null)
         val pending = PendingIntent.getActivity(
             context,
             ID_BADGE,
@@ -323,6 +327,33 @@ class NotificationHelper(private val context: Context) {
         if (canPostNotifications()) {
             NotificationManagerCompat.from(context).cancelAll()
             IncomingCallRinger.stop()
+        }
+    }
+
+    /**
+     * One-time cleanup for older versions that stored PII in notification extras and registered
+     * push tokens that might be linked to old PII payloads. Cancels notifications and drops the
+     * stored FCM token so it is re-registered cleanly; removes legacy PII push keys from prefs.
+     */
+    fun clearLegacyPii() {
+        runCatching { cancelAll() }
+        runCatching {
+            val migrated = context.getSharedPreferences("squall_pii_migration", Context.MODE_PRIVATE)
+            if (!migrated.getBoolean("v1", false)) {
+                val prefsDir = java.io.File(context.applicationInfo.dataDir, "shared_prefs")
+                prefsDir.listFiles()?.forEach { file ->
+                    val prefs = context.getSharedPreferences(file.nameWithoutExtension, Context.MODE_PRIVATE)
+                    val editor = prefs.edit()
+                    var changed = false
+                    prefs.all.keys.filter { key ->
+                        key.contains("sender_name", true) || key.contains("chat_number", true) ||
+                            key.contains("fcm_token", true) || key.contains("fcmToken", false) ||
+                            key.equals("last_sender_name", true)
+                    }.forEach { key -> editor.remove(key); changed = true }
+                    if (changed) editor.apply()
+                }
+                migrated.edit().putBoolean("v1", true).apply()
+            }
         }
     }
 }

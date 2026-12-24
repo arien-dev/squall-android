@@ -5,11 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.aegischat.app.AppContainer
-import com.aegischat.app.data.api.ApiException
 import com.aegischat.app.data.api.ErrorMapper
-import com.aegischat.app.data.passkey.PasskeyException
-import com.aegischat.app.data.passkey.PasskeyManager
-import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,17 +15,13 @@ data class SettingsUiState(
     val displayName: String = "",
     val bio: String = "",
     val avatarUrl: String = "",
+    val avatarBusy: Boolean = false,
     val shareProfile: Boolean = false,
     val savingProfile: Boolean = false,
     val profileMessage: String? = null,
     val profileError: String? = null,
     val accountBusy: Boolean = false,
     val accountError: String? = null,
-    val passkeyBusy: Boolean = false,
-    val passkeyMessage: String? = null,
-    val passkeyError: String? = null,
-    val passkeys: List<com.aegischat.app.domain.PasskeyInfo> = emptyList(),
-    val passkeysLoading: Boolean = false,
 )
 
 class SettingsViewModel(private val container: AppContainer) : ViewModel() {
@@ -51,7 +43,6 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun onDisplayNameChange(value: String) { _state.value = _state.value.copy(displayName = value, profileError = null, profileMessage = null) }
     fun onBioChange(value: String) { _state.value = _state.value.copy(bio = value, profileError = null, profileMessage = null) }
-    fun onAvatarUrlChange(value: String) { _state.value = _state.value.copy(avatarUrl = value, profileError = null, profileMessage = null) }
     fun onShareProfileChange(value: Boolean) { _state.value = _state.value.copy(shareProfile = value) }
 
     fun saveProfile(onSuccess: () -> Unit) {
@@ -65,7 +56,6 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                     bio = s.bio.trim(),
                     shareProfile = s.shareProfile,
                     readReceiptsEnabled = null,
-                    avatarUrl = s.avatarUrl.trim(),
                 )
             }
             if (result.isSuccess) {
@@ -80,53 +70,33 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun addPasskey(context: Context, baseUrl: String) {
-        if (_state.value.passkeyBusy) return
-        _state.value = _state.value.copy(passkeyBusy = true, passkeyMessage = null, passkeyError = null)
+    /** Uploads a raw image body (max 512 KB) via POST /api/avatar. */
+    fun uploadAvatar(bytes: ByteArray, mimeType: String) {
+        if (_state.value.avatarBusy) return
+        if (!mimeType.startsWith("image/")) {
+            _state.value = _state.value.copy(profileError = "Bitte eine Bilddatei auswählen.")
+            return
+        }
+        if (bytes.size > com.aegischat.app.data.api.ApiClient.AVATAR_MAX_BYTES) {
+            _state.value = _state.value.copy(profileError = "Profilbild ist zu groß (max. 512 KB).")
+            return
+        }
+        _state.value = _state.value.copy(avatarBusy = true, profileError = null, profileMessage = null)
         viewModelScope.launch {
-            try {
-                val flow = container.api.passkeyRegisterOptions()
-                val registrationJson = PasskeyManager.createCredential(context, flow.options.toString(), baseUrl)
-                val credential = container.api.json.parseToJsonElement(registrationJson).jsonObject
-                container.api.passkeyRegisterVerify(flow.flowId, credential, "Dieses Android-Gerät")
+            val result = runCatching {
+                kotlinx.coroutines.withContext(Dispatchers.IO) { repository.uploadAvatar(bytes, mimeType) }
+            }
+            result.onSuccess { url ->
                 _state.value = _state.value.copy(
-                    passkeyBusy = false,
-                    passkeyMessage = "Passkey wurde für dieses Konto hinzugefügt.",
+                    avatarBusy = false,
+                    avatarUrl = url,
+                    profileMessage = "Profilbild gespeichert.",
                 )
-                loadPasskeys()
-            } catch (e: Exception) {
-                val message = when {
-                    e is PasskeyException -> e.message ?: "Passkey konnte nicht erstellt werden."
-                    e is ApiException && (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501 || e.statusCode == 400 || e.statusCode == 403) ->
-                        "Passkeys sind noch nicht freigeschaltet (assetlinks.json/Server-Konfiguration prüfen)."
-                    else -> ErrorMapper.networkMessage(e)
-                }
-                _state.value = _state.value.copy(passkeyBusy = false, passkeyError = message)
-            }
-        }
-    }
-
-    fun loadPasskeys() {
-        if (_state.value.passkeysLoading) return
-        _state.value = _state.value.copy(passkeysLoading = true)
-        viewModelScope.launch {
-            val result = runCatching { kotlinx.coroutines.withContext(Dispatchers.IO) { container.api.listPasskeys() } }
-            result.onSuccess { list ->
-                _state.value = _state.value.copy(passkeysLoading = false, passkeys = list)
-            }.onFailure {
-                _state.value = _state.value.copy(passkeysLoading = false)
-            }
-        }
-    }
-
-    fun deletePasskey(id: String) {
-        viewModelScope.launch {
-            val result = runCatching { kotlinx.coroutines.withContext(Dispatchers.IO) { container.api.deletePasskey(id) } }
-            result.onSuccess {
-                _state.value = _state.value.copy(passkeyMessage = "Passkey entfernt.", passkeyError = null)
-                loadPasskeys()
             }.onFailure { e ->
-                _state.value = _state.value.copy(passkeyError = ErrorMapper.networkMessage(e))
+                _state.value = _state.value.copy(
+                    avatarBusy = false,
+                    profileError = ErrorMapper.networkMessage(e),
+                )
             }
         }
     }

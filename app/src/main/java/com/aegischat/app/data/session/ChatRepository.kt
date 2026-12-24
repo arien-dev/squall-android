@@ -2,6 +2,8 @@ package com.aegischat.app.data.session
 
 import com.aegischat.app.data.api.ApiClient
 import com.aegischat.app.data.api.ApiException
+import com.aegischat.app.data.api.AvatarUrls
+import com.aegischat.app.data.api.TurnCredentials
 import com.aegischat.app.data.api.ErrorMapper
 import com.aegischat.app.data.api.UnauthorizedException
 import com.aegischat.app.data.crypto.CryptoEngine
@@ -97,12 +99,24 @@ class ChatRepository(
 
     @Volatile var session: SessionData? = null
     @Volatile var onUnauthorized: () -> Unit = {}
+    @Volatile
+    private var cachedTurn: TurnCredentials? = null
+
+    suspend fun refreshTurnCredentials() {
+        runCatching { withContext(Dispatchers.IO) { api.turnCredentials() } }
+            .onSuccess { cachedTurn = it }
+    }
+
+    /** ICE servers exclusively from GET /api/turn-credentials (never hardcoded STUN). */
+    fun currentTurnCredentials(): TurnCredentials = cachedTurn ?: TurnCredentials(emptyList(), false)
+
     @Volatile var activeRoomId: String? = null
     @Volatile var appInForeground: Boolean = false
     @Volatile var lastCallOfferCreatedAt: Long? = null
     @Volatile var lastCallOfferMessageId: String? = null
 
     private val sharedKeys = ConcurrentHashMap<String, ByteArray>()
+    private val peerPublicKeys = ConcurrentHashMap<String, String>()
     private val ownNumbers = ConcurrentHashMap.newKeySet<String>()
 
     private val _updates = MutableSharedFlow<RealtimeUpdate>(extraBufferCapacity = 128)
@@ -116,7 +130,9 @@ class ChatRepository(
 
     fun applySession(session: SessionData?) {
         this.session = session
+        cachedTurn = null
         sharedKeys.clear()
+        peerPublicKeys.clear()
         ownNumbers.clear()
         if (session != null) {
             ownNumbers.add(session.mainNumber)
@@ -139,29 +155,25 @@ class ChatRepository(
         completeLogin(response, identifier, password)
     }
 
-    /**
-     * Finishes a passkey login once the WebAuthn assertion was verified by the server. The private
-     * chat key is still protected by the account password, so it is unwrapped with the password
-     * entered in the login form.
-     */
-    suspend fun completePasskeyLogin(response: AuthResponse, identifier: String, password: String): SessionData =
-        withContext(Dispatchers.IO) {
-            completeLogin(response, identifier, password)
-        }
-
     private fun completeLogin(response: AuthResponse, identifier: String, password: String): SessionData {
         var profile = response.profile
         var publicKey = profile.publicKey
         var encryptedPrivateKey = profile.encryptedPrivateKey
-        var privateJwk: String? = null
+        var privateJwk: String
         if (publicKey.isNullOrBlank() || encryptedPrivateKey.isNullOrBlank()) {
             val pair = CryptoEngine.generateKeyPair()
             val encrypted = CryptoEngine.encryptPrivateKey(pair.privateJwkJson, password)
-            profile = api.updateProfile(
-                mapOf(
-                    "public_key" to JsonPrimitive(pair.publicKeyB64),
-                    "encrypted_private_key" to JsonPrimitive(encrypted),
-                ),
+            val updated = runCatching {
+                api.updateProfile(
+                    mapOf(
+                        "public_key" to JsonPrimitive(pair.publicKeyB64),
+                        "encrypted_private_key" to JsonPrimitive(encrypted),
+                    ),
+                )
+            }.getOrNull()
+            profile = mergeProfile(profile, updated).copy(
+                publicKey = pair.publicKeyB64,
+                encryptedPrivateKey = encrypted,
             )
             publicKey = pair.publicKeyB64
             encryptedPrivateKey = encrypted
@@ -169,7 +181,20 @@ class ChatRepository(
         } else {
             privateJwk = CryptoEngine.decryptPrivateKey(encryptedPrivateKey, password)
                 ?: throw ApiException("Privater Schlüssel konnte nicht entschlüsselt werden.")
+            if (CryptoEngine.isLegacyPrivateKeyVault(encryptedPrivateKey)) {
+                val rehashed = CryptoEngine.encryptPrivateKey(privateJwk, password)
+                val updated = runCatching {
+                    api.updateProfile(mapOf("encrypted_private_key" to JsonPrimitive(rehashed)))
+                }.getOrNull()
+                profile = mergeProfile(profile, updated).copy(
+                    publicKey = publicKey,
+                    encryptedPrivateKey = updated?.encryptedPrivateKey?.takeIf { it.isNotBlank() } ?: rehashed,
+                )
+            } else if (AvatarUrls.normalize(profile.avatarUrl) != profile.avatarUrl) {
+                profile = profile.copy(avatarUrl = AvatarUrls.normalize(profile.avatarUrl))
+            }
         }
+        val now = System.currentTimeMillis()
         val session = SessionData(
             accessToken = response.accessToken,
             user = response.user,
@@ -179,14 +204,40 @@ class ChatRepository(
             theme = settings.theme.value,
             pushEnabled = settings.pushEnabled.value,
             readReceiptsEnabled = profile.readReceiptsEnabled,
-            paddingEnabled = settings.paddingEnabled.value,
+            paddingEnabled = true,
             lastSenderNumber = settings.lastSenderNumber.value,
             accountPassword = password,
+            issuedAtMs = now,
+            expiresAtMs = tokenExpiry(response, now),
         )
         settings.savedIdentifier = identifier
         settings.displayName = session.displayName
         settings.setReadReceipts(profile.readReceiptsEnabled)
         return session
+    }
+
+    private fun tokenExpiry(response: AuthResponse, now: Long): Long {
+        val max = now + SessionData.TOKEN_TTL_MS
+        val fromExpiresIn = response.expiresIn?.takeIf { it > 0 }?.let { now + it * 1000L }
+        val fromTimestamp = Timestamp.parse(response.expiresAt)
+            ?: Timestamp.parse(response.tokenExpiresAt)
+        val candidate = fromExpiresIn ?: fromTimestamp
+        return if (candidate != null && candidate > now) minOf(candidate, max) else max
+    }
+
+    private fun mergeProfile(base: Profile, updated: Profile?): Profile {
+        if (updated == null) return base
+        return base.copy(
+            displayName = updated.displayName ?: base.displayName,
+            bio = updated.bio ?: base.bio,
+            avatarUrl = AvatarUrls.normalize(updated.avatarUrl) ?: base.avatarUrl,
+            shareProfile = updated.shareProfile,
+            readReceiptsEnabled = updated.readReceiptsEnabled,
+            publicKey = updated.publicKey?.takeIf { it.isNotBlank() } ?: base.publicKey,
+            encryptedPrivateKey = updated.encryptedPrivateKey?.takeIf { it.isNotBlank() } ?: base.encryptedPrivateKey,
+            isAdmin = updated.isAdmin || base.isAdmin,
+            isSupport = updated.isSupport || base.isSupport,
+        )
     }
 
     suspend fun register(username: String, password: String, inviteCode: String?): SessionData = withContext(Dispatchers.IO) {
@@ -215,8 +266,10 @@ class ChatRepository(
             theme = settings.theme.value,
             pushEnabled = settings.pushEnabled.value,
             readReceiptsEnabled = profile.readReceiptsEnabled,
-            paddingEnabled = settings.paddingEnabled.value,
+            paddingEnabled = true,
             accountPassword = password,
+            issuedAtMs = System.currentTimeMillis(),
+            expiresAtMs = System.currentTimeMillis() + SessionData.TOKEN_TTL_MS,
         )
         settings.savedIdentifier = username
         settings.displayName = session.displayName
@@ -241,7 +294,9 @@ class ChatRepository(
         burnerDao.clearAll()
         groupDao.clearAll()
         cache.clear()
+        cachedTurn = null
         sharedKeys.clear()
+        peerPublicKeys.clear()
         ownNumbers.clear()
         settings.clearSessionScoped()
         session = null
@@ -296,6 +351,9 @@ class ChatRepository(
         val obj = event.payload
         try {
             when (event.type) {
+                "session_revoked" -> {
+                    onUnauthorized()
+                }
                 "message" -> {
                     val msgObj = (obj["message"] as? JsonObject) ?: obj
                     val dto = json.decodeFromJsonElement(MessageDto.serializer(), msgObj)
@@ -400,6 +458,10 @@ class ChatRepository(
         val peer = if (fromMe) dto.recipientNumber else dto.senderNumber
         val roomId = dto.roomId.ifBlank { peer }
         val createdAt = dto.createdAtMillis.takeIf { it > 0 } ?: System.currentTimeMillis()
+        val existing = messageDao.getById(dto.id)
+        // Own messages are stored locally with a self-readable v1 copy created at send time.
+        // Never overwrite it with the server's v2 ciphertext (which the sender cannot decrypt).
+        val storedPayload = if (fromMe && existing != null) existing.encryptedPayload else dto.payloadString
         val entity = MessageEntity(
             id = dto.id,
             roomId = roomId,
@@ -407,7 +469,7 @@ class ChatRepository(
             recipientId = dto.recipientId,
             senderNumber = dto.senderNumber,
             recipientNumber = dto.recipientNumber,
-            encryptedPayload = dto.payloadString,
+            encryptedPayload = storedPayload,
             createdAt = createdAt,
             expiresAt = dto.expiresAtMillis,
             viewOnce = dto.viewOnce,
@@ -417,7 +479,6 @@ class ChatRepository(
             messageType = dto.messageType,
             fromMe = fromMe,
         )
-        val existing = messageDao.getById(dto.id)
         messageDao.upsert(entity)
 
         if (peer.isNotBlank()) {
@@ -597,7 +658,7 @@ class ChatRepository(
                         recipientId = null,
                         senderNumber = senderNumber,
                         recipientNumber = firstPeer,
-                        encryptedPayload = CryptoEngine.encryptPayload(payload.encode(), key, settings.paddingEnabled.value),
+                        encryptedPayload = CryptoEngine.encryptPayload(payload.encode(), key, pad = true),
                         createdAt = System.currentTimeMillis(),
                         expiresAt = null,
                         viewOnce = false,
@@ -646,10 +707,19 @@ class ChatRepository(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             val key = ensureSharedKey(peer)
-            val encrypted = CryptoEngine.encryptPayload(payload.encode(), key, settings.paddingEnabled.value)
+            val plaintext = payload.encode()
+            val encrypted = encryptForPeer(peer, plaintext, key)
             val response = api.sendMessage(senderNumber, peer, encrypted, messageType)
             if (response != null && response.id.isNotBlank()) {
-                processIncoming(response.copy(senderNumber = response.senderNumber.ifBlank { senderNumber }, recipientNumber = response.recipientNumber.ifBlank { peer }))
+                // Persist a self-readable v1 copy locally; the server keeps the v2 ciphertext.
+                val localCopy = CryptoEngine.encryptPayload(plaintext, key, pad = true)
+                processIncoming(
+                    response.copy(
+                        senderNumber = response.senderNumber.ifBlank { senderNumber },
+                        recipientNumber = response.recipientNumber.ifBlank { peer },
+                        encryptedPayload = localCopy,
+                    ),
+                )
             } else {
                 runCatching { loadConversation(peer) }
             }
@@ -659,6 +729,51 @@ class ChatRepository(
             Result.failure(e)
         } catch (e: Exception) {
             Result.failure(ErrorMapper.toApiException(e))
+        }
+    }
+
+    /** Encrypts with the v2 envelope when peer metadata is available, otherwise v1. */
+    fun encryptForPeer(peer: String, plaintext: String, sharedKey: ByteArray): String {
+        val current = session
+        val peerPublicKey = peerPublicKeys[peer]
+        return if (current != null && peerPublicKey != null && current.publicKey.isNotBlank()) {
+            runCatching {
+                CryptoEngine.encryptPayloadV2(
+                    plaintext = plaintext,
+                    sharedKey = sharedKey,
+                    localPublicKeyB64 = current.publicKey,
+                    peerPublicKey = peerPublicKey,
+                    pad = true,
+                )
+            }.getOrElse {
+                CryptoEngine.encryptPayload(plaintext, sharedKey, pad = true)
+            }
+        } else {
+            CryptoEngine.encryptPayload(plaintext, sharedKey, pad = true)
+        }
+    }
+
+    /** Optional E2EE support ticket payload encrypted for support account 11111111. */
+    suspend fun encryptSupportTicketPayload(subject: String, category: String?, message: String): String? = withContext(Dispatchers.IO) {
+        val current = session ?: return@withContext null
+        return@withContext try {
+            val support = api.resolveProfile(number = "11111111")
+            val supportKey = support.publicKey?.takeIf { it.isNotBlank() } ?: return@withContext null
+            val shared = CryptoEngine.deriveSharedKey(current.privateJwkJson, supportKey)
+            val jsonText = buildJsonObject {
+                put("subject", subject)
+                if (!category.isNullOrBlank()) put("category", category)
+                put("message", message)
+            }.toString()
+            CryptoEngine.encryptPayloadV2(
+                plaintext = jsonText,
+                sharedKey = shared,
+                localPublicKeyB64 = current.publicKey,
+                peerPublicKey = supportKey,
+                pad = true,
+            )
+        } catch (e: Exception) {
+            null
         }
     }
 
@@ -676,7 +791,7 @@ class ChatRepository(
                 number = profile.mainNumber ?: peer,
                 username = profile.username ?: "",
                 displayName = profile.displayName ?: profile.username ?: peer,
-                avatarUrl = profile.avatarUrl,
+                avatarUrl = AvatarUrls.normalize(profile.avatarUrl),
                 publicKey = publicKey,
                 nickname = contact?.nickname,
             )
@@ -685,6 +800,8 @@ class ChatRepository(
         val key = CryptoEngine.deriveSharedKey(session.privateJwkJson, contact.publicKey)
         sharedKeys[peer] = key
         sharedKeys[contact.number] = key
+        peerPublicKeys[peer] = contact.publicKey
+        peerPublicKeys[contact.number] = contact.publicKey
         return key
     }
 
@@ -705,7 +822,14 @@ class ChatRepository(
         if (key == null) {
             return ChatMessage(entity, null, null, failed = true)
         }
-        val plain = CryptoEngine.decryptPayloadOrNull(entity.encryptedPayload, key)
+        val current = session
+        val peerPub = peerPublicKeys[peer] ?: peerPublicKeys[entity.roomId]
+        val plain = CryptoEngine.decryptPayloadOrNull(
+            encryptedPayloadJson = entity.encryptedPayload,
+            sharedKey = key,
+            localPrivateJwk = current?.privateJwkJson,
+            peerPublicKey = peerPub,
+        )
         if (plain == null) {
             return ChatMessage(entity, null, null, failed = true)
         }
@@ -752,6 +876,7 @@ class ChatRepository(
     }
 
     suspend fun loadConversation(peer: String, before: String? = null): Pair<Boolean, String?> = withContext(Dispatchers.IO) {
+        if (session != null) runCatching { ensureSharedKey(peer) }
         val response = api.getConversationMessages(peer, 30, before)
         val roomId = response.roomId.ifBlank { peer }
         val existingChat = chatDao.getChat(roomId)
@@ -763,6 +888,7 @@ class ChatRepository(
             val createdAt = dto.createdAtMillis.takeIf { it > 0 } ?: System.currentTimeMillis()
             latest = maxOf(latest, createdAt)
             count++
+            val existingEntity = if (fromMe) messageDao.getById(dto.id) else null
             MessageEntity(
                 id = dto.id,
                 roomId = dto.roomId.ifBlank { roomId },
@@ -770,7 +896,7 @@ class ChatRepository(
                 recipientId = dto.recipientId,
                 senderNumber = dto.senderNumber.ifBlank { if (fromMe) session?.mainNumber ?: "" else peer },
                 recipientNumber = dto.recipientNumber.ifBlank { if (fromMe) peer else session?.mainNumber ?: "" },
-                encryptedPayload = dto.payloadString,
+                encryptedPayload = if (fromMe && existingEntity != null) existingEntity.encryptedPayload else dto.payloadString,
                 createdAt = createdAt,
                 expiresAt = dto.expiresAtMillis,
                 viewOnce = dto.viewOnce,
@@ -865,6 +991,14 @@ class ChatRepository(
 
     suspend fun getChat(roomId: String): ChatEntity? = chatDao.getChat(roomId)
 
+    /** Resolves a room_id to the direct-chat peer number, using local cache first and a sync fallback. */
+    suspend fun resolvePeerForRoom(roomId: String): String? = withContext(Dispatchers.IO) {
+        if (roomId.isBlank()) return@withContext null
+        chatDao.getChat(roomId)?.peer?.takeIf { it.isNotBlank() }?.let { return@withContext it }
+        runCatching { syncChats() }
+        chatDao.getChat(roomId)?.peer?.takeIf { it.isNotBlank() }
+    }
+
     suspend fun getChatByPeer(peer: String): ChatEntity? = chatDao.findByPeer(peer)
 
     suspend fun deleteMessage(id: String) = withContext(Dispatchers.IO) {
@@ -949,16 +1083,18 @@ class ChatRepository(
             val number = dto.contactNumber
             if (number.isBlank()) continue
             val existing = contactDao.getContact(number)
+            val publicKey = dto.publicKey ?: existing?.publicKey ?: ""
             contactDao.upsert(
                 ContactEntity(
                     number = number,
                     username = dto.username ?: existing?.username ?: "",
                     displayName = dto.displayName ?: existing?.displayName ?: dto.username ?: number,
-                    avatarUrl = dto.avatarUrl ?: existing?.avatarUrl,
-                    publicKey = dto.publicKey ?: existing?.publicKey ?: "",
+                    avatarUrl = AvatarUrls.normalize(dto.avatarUrl ?: existing?.avatarUrl),
+                    publicKey = publicKey,
                     nickname = dto.nickname ?: existing?.nickname,
                 ),
             )
+            if (publicKey.isNotBlank()) peerPublicKeys[number] = publicKey
         }
     }
 
@@ -972,11 +1108,12 @@ class ChatRepository(
             number = number,
             username = profile.username ?: "",
             displayName = profile.displayName ?: profile.username ?: number,
-            avatarUrl = profile.avatarUrl,
+            avatarUrl = AvatarUrls.normalize(profile.avatarUrl),
             publicKey = publicKey,
             nickname = nickname,
         )
         contactDao.upsert(entity)
+        peerPublicKeys[number] = publicKey
         entity.toLocal()
     }
 
@@ -1130,28 +1267,40 @@ class ChatRepository(
         bio: String?,
         shareProfile: Boolean?,
         readReceiptsEnabled: Boolean?,
-        avatarUrl: String?,
+        avatarUrl: String? = null,
     ): Profile = withContext(Dispatchers.IO) {
+        // avatar_url is intentionally never sent: avatars are uploaded via POST /api/avatar only.
         val fields = buildMap<String, JsonElement> {
             displayName?.let { put("display_name", JsonPrimitive(it)) }
             bio?.let { put("bio", JsonPrimitive(it)) }
             shareProfile?.let { put("share_profile", JsonPrimitive(it)) }
             readReceiptsEnabled?.let { put("read_receipts_enabled", JsonPrimitive(it)) }
-            avatarUrl?.let { put("avatar_url", JsonPrimitive(it)) }
         }
         val updated = api.updateProfile(fields)
         val current = session
+        val safeAvatar = AvatarUrls.normalize(updated.avatarUrl) ?: current?.profile?.avatarUrl
         if (current != null) {
             session = current.copy(profile = current.profile.copy(
                 displayName = updated.displayName ?: current.profile.displayName,
                 bio = updated.bio ?: current.profile.bio,
-                avatarUrl = updated.avatarUrl ?: current.profile.avatarUrl,
+                avatarUrl = safeAvatar,
                 shareProfile = updated.shareProfile,
                 readReceiptsEnabled = updated.readReceiptsEnabled,
             ))
         }
         readReceiptsEnabled?.let { settings.setReadReceipts(it) }
-        updated
+        updated.copy(avatarUrl = safeAvatar)
+    }
+
+    /** Uploads a raw image (max 512 KB) to POST /api/avatar and stores the internal avatar path. */
+    suspend fun uploadAvatar(bytes: ByteArray, mimeType: String): String = withContext(Dispatchers.IO) {
+        val avatarUrl = api.uploadAvatar(bytes, mimeType)
+        val safe = AvatarUrls.normalize(avatarUrl) ?: throw ApiException("Ungültige Avatar-URL.")
+        val current = session
+        if (current != null) {
+            session = current.copy(profile = current.profile.copy(avatarUrl = safe))
+        }
+        safe
     }
 
     suspend fun registerPushToken(token: String): Boolean? = withContext(Dispatchers.IO) {

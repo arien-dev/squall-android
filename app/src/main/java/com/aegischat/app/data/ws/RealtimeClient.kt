@@ -19,13 +19,19 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.net.URLEncoder
+import kotlin.random.Random
 
 data class WsEvent(val type: String, val payload: JsonObject)
 
+/**
+ * WebSocket client using short-lived tickets from POST /api/ws-ticket.
+ * The Bearer token is never placed in the WebSocket URL or headers.
+ */
 class RealtimeClient(
     private val httpClient: OkHttpClient,
     private val wsUrl: String,
-    private val tokenProvider: () -> String?,
+    private val ticketProvider: suspend () -> String?,
     private val scope: CoroutineScope,
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -37,30 +43,44 @@ class RealtimeClient(
     val connected: StateFlow<Boolean> = _connected
 
     private var socket: WebSocket? = null
+    private var connectJob: Job? = null
     private var reconnectJob: Job? = null
     private var heartbeatJob: Job? = null
     private var manualClose = false
-    private var backoffMs = 1_000L
+    private var reconnectAttempts = 0
     private var connecting = false
 
     fun connect() {
-        val token = tokenProvider()?.takeIf { it.isNotBlank() } ?: return
         if (connecting || _connected.value) return
         manualClose = false
         connecting = true
-        val request = Request.Builder()
-            .url(wsUrl)
-            .header("Authorization", "Bearer $token")
-            .build()
-        socket = httpClient.newWebSocket(request, listener)
+        connectJob?.cancel()
+        connectJob = scope.launch {
+            val ticket = runCatching { ticketProvider() }.getOrNull()?.takeIf { it.isNotBlank() }
+            if (ticket.isNullOrBlank()) {
+                connecting = false
+                scheduleReconnect()
+                return@launch
+            }
+            val url = buildString {
+                append(wsUrl.trimEnd('/'))
+                append("?ticket=")
+                append(URLEncoder.encode(ticket, "UTF-8"))
+            }
+            val request = Request.Builder()
+                .url(url)
+                .build()
+            socket = httpClient.newWebSocket(request, listener)
+        }
     }
 
     fun reconnectNow() {
         if (manualClose) return
         reconnectJob?.cancel()
-        backoffMs = 1_000L
+        reconnectAttempts = 0
         if (_connected.value) return
         connecting = false
+        connectJob?.cancel()
         socket?.cancel()
         socket = null
         connect()
@@ -68,6 +88,7 @@ class RealtimeClient(
 
     fun disconnect() {
         manualClose = true
+        connectJob?.cancel()
         reconnectJob?.cancel()
         heartbeatJob?.cancel()
         connecting = false
@@ -101,8 +122,10 @@ class RealtimeClient(
     private fun scheduleReconnect() {
         if (manualClose) return
         reconnectJob?.cancel()
-        val wait = backoffMs
-        backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+        val attempt = reconnectAttempts.coerceAtMost(6)
+        val base = minOf(30_000L, 1_000L * (1L shl attempt))
+        val wait = base + Random.nextLong(0, 500)
+        reconnectAttempts++
         reconnectJob = scope.launch {
             delay(wait)
             connecting = false
@@ -113,7 +136,7 @@ class RealtimeClient(
     private val listener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             connecting = false
-            backoffMs = 1_000L
+            reconnectAttempts = 0
             _connected.value = true
             startHeartbeat()
         }
@@ -121,7 +144,7 @@ class RealtimeClient(
         override fun onMessage(webSocket: WebSocket, text: String) {
             try {
                 val obj = json.parseToJsonElement(text).jsonObject
-                val type = obj["type"]?.toString()?.trim('"') ?: return
+                val type = obj["type"]?.jsonPrimitiveContent() ?: return
                 if (type == "pong") return
                 _events.tryEmit(WsEvent(type, obj))
             } catch (e: Exception) {
@@ -147,4 +170,7 @@ class RealtimeClient(
             scheduleReconnect()
         }
     }
+
+    private fun kotlinx.serialization.json.JsonElement.jsonPrimitiveContent(): String? =
+        (this as? kotlinx.serialization.json.JsonPrimitive)?.content
 }

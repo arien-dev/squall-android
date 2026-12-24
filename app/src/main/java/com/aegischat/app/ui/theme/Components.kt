@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
@@ -28,10 +29,19 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
@@ -39,7 +49,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import android.graphics.BitmapFactory
+import com.aegischat.app.SquallApp
+import com.aegischat.app.data.api.AvatarUrls
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -238,11 +252,30 @@ fun SquallAvatar(
     online: Boolean = false,
 ) {
     val colors = SquallThemeTokens.colors
+    val context = LocalContext.current
+    // Only internal /api/avatars/<id> paths are loaded, authenticated with the Bearer token.
+    val safePath = AvatarUrls.normalize(avatarUrl)
+    var bitmap by remember(safePath) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(safePath) {
+        val app = context.applicationContext as? SquallApp
+        bitmap = if (safePath != null && app != null) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = app.container.api.downloadAvatarPath(safePath)
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                }.getOrNull()
+            }
+        } else {
+            null
+        }
+    }
     Box(modifier = Modifier.size(size)) {
-        if (!avatarUrl.isNullOrBlank()) {
-            AsyncImage(
-                model = avatarUrl,
+        val loaded = bitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded,
                 contentDescription = null,
+                contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .size(size)
                     .clip(CircleShape),

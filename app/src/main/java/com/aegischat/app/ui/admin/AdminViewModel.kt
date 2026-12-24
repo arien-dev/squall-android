@@ -111,10 +111,10 @@ class AdminViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun updateTicket(ticketId: String, status: String?, reply: String?) {
+    fun updateTicket(ticketId: String, ticketRef: String?, status: String?, reply: String?) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { api.updateAdminSupportTicket(ticketId, null, status, reply) }
+                runCatching { api.updateAdminSupportTicket(ticketId, ticketRef, status, reply) }
             }
             result.onSuccess {
                 _state.value = _state.value.copy(message = "Ticket aktualisiert.", error = null)

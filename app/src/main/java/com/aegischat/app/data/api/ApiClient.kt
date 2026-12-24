@@ -92,14 +92,18 @@ class ApiClient(
         } catch (e: IOException) {
             throw ApiException(ErrorMapper.networkMessage(e))
         }
-        if (response.code == 401) {
+        if (response.code == 401 || response.code == 403) {
             response.close()
             onUnauthorized()
-            throw UnauthorizedException()
+            throw UnauthorizedException(statusCode = response.code)
         }
         if (!response.isSuccessful) {
             val raw = runCatching { response.body?.string() }.getOrNull()
             response.close()
+            if (raw != null && raw.contains("session_revoked")) {
+                onUnauthorized()
+                throw SessionRevokedException()
+            }
             val serverError = if (parseError) extractError(raw) else null
             throw ApiException(ErrorMapper.httpMessage(response.code, serverError), response.code, serverError)
         }
@@ -447,92 +451,6 @@ class ApiClient(
         request("DELETE", "/api/push/fcm", body = jsonBody(body)).use { }
     }
 
-    // ------------------------------------------------------------ passkeys (WebAuthn)
-
-    private fun unwrapWebAuthnOptions(obj: JsonObject): JsonObject {
-        var current = obj
-        for (key in listOf("data", "options", "publicKey")) {
-            val next = current[key] as? JsonObject ?: continue
-            current = next
-        }
-        return current
-    }
-
-    private fun parseAuthResponseText(text: String): AuthResponse {
-        val root = runCatching { json.parseToJsonElement(text) }.getOrNull() as? JsonObject
-            ?: throw ApiException("Unerwartete Antwort vom Server.")
-        var obj = root
-        for (key in listOf("data", "session")) {
-            (obj[key] as? JsonObject)?.let { obj = it }
-        }
-        return try {
-            json.decodeFromJsonElement(AuthResponse.serializer(), obj)
-        } catch (e: Exception) {
-            throw ApiException("Unerwartete Antwort vom Server.")
-        }
-    }
-
-    /**
-     * Assumed worker contract (see README): remote WebAuthn begin endpoints that return public-key
-     * credential request options, and verify endpoints that return the same AuthResponse as /login.
-     */
-    data class PasskeyFlow(val flowId: String, val options: JsonObject)
-
-    fun passkeyLoginOptions(identifier: String): PasskeyFlow {
-        val body = buildJsonObject {
-            if (identifier.isNotBlank()) put("identifier", identifier)
-        }
-        return request("POST", "/api/passkeys/login/options", body = jsonBody(body), auth = false).use { response ->
-            val root = runCatching { json.parseToJsonElement(response.bodyString()).jsonObject }.getOrNull()
-                ?: throw ApiException("Unerwartete Antwort vom Server.")
-            val flowId = root["flowId"]?.jsonPrimitive?.contentOrNull
-                ?: throw ApiException("Unerwartete Antwort vom Server.")
-            val options = unwrapWebAuthnOptions(root)
-            PasskeyFlow(flowId, options)
-        }
-    }
-
-    fun passkeyLoginVerify(flowId: String, response: JsonObject): AuthResponse {
-        val body = buildJsonObject {
-            put("flowId", flowId)
-            put("response", response)
-        }
-        return request("POST", "/api/passkeys/login/verify", body = jsonBody(body), auth = false).use { response ->
-            parseAuthResponseText(response.bodyString())
-        }
-    }
-
-    fun passkeyRegisterOptions(): PasskeyFlow {
-        return request("POST", "/api/passkeys/register/options", body = jsonBody(buildJsonObject { })).use { response ->
-            val root = runCatching { json.parseToJsonElement(response.bodyString()).jsonObject }.getOrNull()
-                ?: throw ApiException("Unerwartete Antwort vom Server.")
-            val flowId = root["flowId"]?.jsonPrimitive?.contentOrNull
-                ?: throw ApiException("Unerwartete Antwort vom Server.")
-            PasskeyFlow(flowId, unwrapWebAuthnOptions(root))
-        }
-    }
-
-    fun passkeyRegisterVerify(flowId: String, response: JsonObject, name: String) {
-        val body = buildJsonObject {
-            put("flowId", flowId)
-            put("response", response)
-            put("name", name)
-        }
-        request("POST", "/api/passkeys/register/verify", body = jsonBody(body)).use { }
-    }
-
-    fun listPasskeys(): List<com.aegischat.app.domain.PasskeyInfo> {
-        return request("GET", "/api/passkeys").use { response ->
-            val element = runCatching { json.parseToJsonElement(response.bodyString()) }.getOrNull()
-            val objects = com.aegischat.app.domain.AdminParser.unwrapArray(element)
-            objects.mapNotNull { runCatching { json.decodeFromJsonElement(com.aegischat.app.domain.PasskeyInfo.serializer(), it) }.getOrNull() }
-        }
-    }
-
-    fun deletePasskey(id: String) {
-        request("DELETE", "/api/passkeys", query = mapOf("id" to id)).use { }
-    }
-
     // ------------------------------------------------------------ support tickets
 
     // NOTE: src/worker.js is not present in this repository. These endpoints are an assumed
@@ -551,11 +469,20 @@ class ApiClient(
         }
     }
 
-    fun createSupportTicket(subject: String, message: String, category: String?): SupportTicket? {
+    fun createSupportTicket(
+        subject: String,
+        message: String,
+        category: String?,
+        encryptedPayload: String? = null,
+    ): SupportTicket? {
         val body = buildJsonObject {
             put("subject", subject)
-            put("message", message)
             if (!category.isNullOrBlank()) put("category", category)
+            if (!encryptedPayload.isNullOrBlank()) {
+                put("encrypted_payload", encryptedPayload)
+            } else {
+                put("message", message)
+            }
         }
         return request("POST", "/api/support/tickets", body = jsonBody(body)).use { response ->
             val element = runCatching { json.parseToJsonElement(response.bodyString()) }.getOrNull()
@@ -590,6 +517,76 @@ class ApiClient(
                 else -> null
             }
             obj?.let { SupportParser.parseMessage(it, ticketId) }
+        }
+    }
+
+    // ------------------------------------------------------------ avatars
+
+    /** Uploads a raw image body (max 512 KB) to POST /api/avatar. Returns the server avatar_url. */
+    fun uploadAvatar(bytes: ByteArray, mimeType: String): String {
+        if (!mimeType.startsWith("image/")) throw ApiException("Bitte eine Bilddatei auswählen.")
+        if (bytes.isEmpty()) throw ApiException("Bitte eine Bilddatei auswählen.")
+        if (bytes.size > AVATAR_MAX_BYTES) throw ApiException("Profilbild ist zu groß (max. 512 KB).")
+        val media = mimeType.toMediaType()
+        val body = bytes.toRequestBody(media)
+        return request("POST", "/api/avatar", body = body).use { response ->
+            val obj = runCatching { json.parseToJsonElement(response.bodyString()).jsonObject }.getOrNull()
+            val avatarUrl = obj?.get("avatar_url")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: throw ApiException("Profilbild-Upload fehlgeschlagen.")
+            AvatarUrls.normalize(avatarUrl) ?: throw ApiException("Ungültige Avatar-URL.")
+        }
+    }
+
+    /** Authenticated avatar download via GET /api/avatars/<userId> with Bean token. */
+    fun downloadAvatar(userId: String): ByteArray {
+        val safe = userId.trim()
+        if (safe.isEmpty() || !safe.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+            throw ApiException("Ungültige Avatar-ID.")
+        }
+        return request("GET", "/api/avatars/${encodePath(safe)}", auth = true).use { response ->
+            response.body?.bytes() ?: ByteArray(0)
+        }
+    }
+
+    /** Downloads an internal avatar path returned by the server, with Bearer authentication. */
+    fun downloadAvatarPath(path: String): ByteArray {
+        val normalized = AvatarUrls.normalize(path) ?: throw ApiException("Ungültiger Avatar-Pfad.")
+        return request("GET", normalized, auth = true).use { response ->
+            response.body?.bytes() ?: ByteArray(0)
+        }
+    }
+
+    // ------------------------------------------------------------ realtime & TURN
+
+    /** Exchanges the Bearer token for a short-lived WebSocket ticket (POST /api/ws-ticket). */
+    fun createWsTicket(): String {
+        return request("POST", "/api/ws-ticket", body = jsonBody(buildJsonObject {}), auth = true).use { response ->
+            val obj = runCatching { json.parseToJsonElement(response.bodyString()).jsonObject }.getOrNull()
+            obj?.get("ticket")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: throw ApiException("Realtime-Ticket konnte nicht geladen werden.")
+        }
+    }
+
+    /** Loads ICE servers exclusively from GET /api/turn-credentials. */
+    fun turnCredentials(): TurnCredentials {
+        return request("GET", "/api/turn-credentials", auth = true).use { response ->
+            val root = runCatching { json.parseToJsonElement(response.bodyString()).jsonObject }.getOrNull()
+                ?: return TurnCredentials(emptyList(), false)
+            val relayRecommended = root["relayRecommended"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
+            val servers = (root["iceServers"] as? JsonArray).orEmpty().mapNotNull { element ->
+                val obj = element as? JsonObject ?: return@mapNotNull null
+                val urls = when (val raw = obj["urls"] ?: obj["url"]) {
+                    is JsonArray -> raw.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotBlank() } }
+                    is JsonPrimitive -> listOfNotNull(raw.contentOrNull?.takeIf { it.isNotBlank() })
+                    else -> emptyList()
+                }
+                if (urls.isEmpty()) null else IceServerDto(
+                    urls = urls,
+                    username = obj["username"]?.jsonPrimitive?.contentOrNull,
+                    credential = obj["credential"]?.jsonPrimitive?.contentOrNull,
+                )
+            }
+            TurnCredentials(servers, relayRecommended)
         }
     }
 
@@ -692,10 +689,10 @@ class ApiClient(
         }
     }
 
-    fun updateAdminSupportTicket(ticketId: String?, userNumber: String?, status: String?, replyMessage: String?) {
+    fun updateAdminSupportTicket(ticketId: String?, ticketRef: String?, status: String?, replyMessage: String?) {
         val body = buildJsonObject {
             if (!ticketId.isNullOrBlank()) put("ticket_id", ticketId)
-            if (!userNumber.isNullOrBlank()) put("user_number", userNumber)
+            if (!ticketRef.isNullOrBlank()) put("ticket_ref", ticketRef)
             if (!status.isNullOrBlank()) put("status", status)
             if (!replyMessage.isNullOrBlank()) put("reply_message", replyMessage)
         }
@@ -716,7 +713,14 @@ class ApiClient(
 
     private fun encodePath(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
+    /** Test helper: performs an authenticated GET through the shared request pipeline. */
+    internal fun requestForTest(path: String) {
+        request("GET", path, auth = true).close()
+    }
+
     companion object {
+        const val AVATAR_MAX_BYTES = 512 * 1024
+
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
@@ -724,4 +728,36 @@ class ApiClient(
             .pingInterval(0, TimeUnit.SECONDS)
             .build()
     }
+}
+
+
+data class IceServerDto(
+    val urls: List<String>,
+    val username: String? = null,
+    val credential: String? = null,
+)
+
+data class TurnCredentials(
+    val iceServers: List<IceServerDto>,
+    val relayRecommended: Boolean,
+)
+
+/** Only internal avatar paths are allowed. External URLs are rejected. */
+object AvatarUrls {
+    private val allowed = Regex("^/api/avatars/[A-Za-z0-9_-]+$")
+
+    fun normalize(url: String?): String? {
+        val value = url?.trim().orEmpty()
+        if (value.isEmpty()) return null
+        if (allowed.matches(value)) return value
+        if (value.startsWith("/api/avatars/")) {
+            val id = value.removePrefix("/api/avatars/").substringBefore('?').substringBefore('#')
+            if (id.isNotEmpty() && id.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+                return "/api/avatars/$id"
+            }
+        }
+        return null
+    }
+
+    fun isSafe(url: String?): Boolean = normalize(url) != null
 }

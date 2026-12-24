@@ -79,6 +79,7 @@ import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : FragmentActivity() {
     private val container: AppContainer by lazy { (application as SquallApp).container }
@@ -196,11 +197,12 @@ class MainActivity : FragmentActivity() {
             }
             val type = extras.getString("type")
             if (type != null) {
-                val chatNumber = extras.getString("chat_number")
                 val roomId = extras.getString("room_id")
                 val messageId = extras.getString("message_id")
-                if (!chatNumber.isNullOrBlank() || !roomId.isNullOrBlank() || type == "call" || type == "support") {
-                    appViewModel.onNotificationTap(DeepLink(type, chatNumber, roomId, messageId))
+                // Notification deep links carry only type, room_id and message_id.
+                // Legacy PII extras (chat_number, sender_name) are ignored completely.
+                if (!roomId.isNullOrBlank() || type == "call" || type == "support" || type == "message") {
+                    appViewModel.onNotificationTap(DeepLink(type, null, roomId, messageId))
                     return
                 }
             }
@@ -244,16 +246,14 @@ class MainActivity : FragmentActivity() {
         fun intentForNotification(
             context: Context,
             type: String,
-            chatNumber: String?,
             roomId: String?,
             messageId: String?,
         ): Intent {
             return Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra("type", type)
-                putExtra("chat_number", chatNumber)
-                putExtra("room_id", roomId)
-                putExtra("message_id", messageId)
+                if (!roomId.isNullOrBlank()) putExtra("room_id", roomId)
+                if (!messageId.isNullOrBlank()) putExtra("message_id", messageId)
             }
         }
     }
@@ -388,10 +388,15 @@ private fun UnlockedContent(
             }
             "new-chat" -> { navController.popBackStack("chats", false); appViewModel.consumeDeepLink() }
             else -> {
-                val peer = link.chatNumber ?: link.roomId
+                val roomId = link.roomId.orEmpty()
+                var peer = link.chatNumber
+                if (peer.isNullOrBlank() && roomId.isNotBlank()) {
+                    peer = withContext(Dispatchers.IO) {
+                        runCatching { container.repository.resolvePeerForRoom(roomId) }.getOrNull()
+                    } ?: roomId
+                }
                 if (!peer.isNullOrBlank()) {
-                    val room = Uri.encode(link.roomId.orEmpty())
-                    navController.navigate("chat/${Uri.encode(peer)}?roomId=$room")
+                    navController.navigate("chat/${Uri.encode(peer)}?roomId=${Uri.encode(roomId)}")
                 }
                 appViewModel.consumeDeepLink()
             }
@@ -433,9 +438,6 @@ private fun UnlockedContent(
                     AdminScreen(
                         viewModel = adminViewModel,
                         onBack = { navController.popBackStack() },
-                        onOpenChat = { number ->
-                            navController.navigate("chat/${Uri.encode(number)}?roomId=")
-                        },
                     )
                 } else {
                     Box(Modifier.fillMaxSize().background(SquallThemeTokens.colors.page), contentAlignment = Alignment.Center) {

@@ -94,6 +94,19 @@ class ExtendedFeaturesTest {
     }
 
     @Test
+    fun adminSupportTicketUsesTicketRefInsteadOfUserNumber() {
+        val json = Json { ignoreUnknownKeys = true; isLenient = true }
+        val obj = json.parseToJsonElement(
+            """{"ticket_id":"id-1","ticket_ref":"SQ-2026-0042","ticket_status":"in_progress","ciphertext":"abc","subject":"Hilfe"}""",
+        ).jsonObject
+        val ticket = json.decodeFromString(com.aegischat.app.domain.AdminSupportTicket.serializer(), obj.toString())
+        assertEquals("SQ-2026-0042", ticket.displayRef)
+        assertEquals("in_progress", ticket.effectiveStatus)
+        assertEquals("id-1", ticket.effectiveId)
+        assertEquals(null, ticket.userNumber)
+    }
+
+    @Test
     fun supportParserIgnoresGarbage() {
         val json = Json
         assertEquals(null, SupportParser.parseTicket(json.parseToJsonElement("\"nope\"")))

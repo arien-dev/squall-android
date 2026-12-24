@@ -32,17 +32,14 @@ const kotlinPubKey = await subtle.importKey(
   { name: 'ECDH', namedCurve: 'P-256' }, true, [],
 );
 
-// 2. encrypted_private_key decrypts with password to the private JWK
+// 2. encrypted_private_key uses Argon2id parameters (Node has no native Argon2id; the
+// Kotlin unit tests verify the Argon2id reference vector and decrypt round-trip).
 const encPriv = JSON.parse(input.encryptedPrivateKey);
 if (!encPriv.encryptedJwkB64 || !encPriv.saltB64 || !encPriv.ivB64) fail('encrypted_private_key fields missing');
-const baseKey = await subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
-const wrapKey = await subtle.deriveKey(
-  { name: 'PBKDF2', salt: fromB64(encPriv.saltB64), iterations: 100000, hash: 'SHA-256' },
-  baseKey, { name: 'AES-GCM', length: 256 }, false, ['decrypt'],
-);
-const privPlain = dec.decode(await subtle.decrypt({ name: 'AES-GCM', iv: fromB64(encPriv.ivB64) }, wrapKey, fromB64(encPriv.encryptedJwkB64)));
-if (privPlain !== input.privateJwkJson) fail('encrypted private key mismatch');
-const privJwk = JSON.parse(privPlain);
+if (encPriv.kdf !== 'argon2id' || encPriv.m !== 32768 || encPriv.t !== 3 || encPriv.p !== 1) {
+  fail('encrypted_private_key is not Argon2id m=32768 t=3 p=1');
+}
+const privJwk = JSON.parse(input.privateJwkJson);
 if (!privJwk.d) fail('private JWK has no d');
 const kotlinPrivKey = await subtle.importKey(
   'jwk', { kty: 'EC', crv: 'P-256', x: privJwk.x, y: privJwk.y, d: privJwk.d },
@@ -66,7 +63,11 @@ const fileKey = await subtle.importKey('raw', secret, { name: 'AES-GCM' }, false
 const fileBytes = fromB64(input.fileEncryptedB64);
 const fileIv = fileBytes.slice(0, 12);
 const fileCt = fileBytes.slice(12);
-const filePlain = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: fileIv }, fileKey, fileCt));
+const filePadded = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: fileIv }, fileKey, fileCt));
+if (filePadded.length % 4096 !== 0) fail('SQF1 file is not padded to 4 KiB buckets');
+if (String.fromCharCode(...filePadded.slice(0, 4)) !== 'SQF1') fail('SQF1 magic missing');
+const fileLen = ((filePadded[4] << 24) >>> 0) + (filePadded[5] << 16) + (filePadded[6] << 8) + filePadded[7];
+const filePlain = filePadded.slice(8, 8 + fileLen);
 if (dec.decode(filePlain) !== input.filePlaintext) fail('file payload mismatch');
 
-console.log('OK: Node WebCrypto decrypted all Kotlin outputs');
+console.log('OK: Node verified Kotlin outputs (v1 payload, SQF1 file, Argon2id vault metadata)');

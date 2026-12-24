@@ -199,10 +199,10 @@ class CallActivity : FragmentActivity() {
         ): Intent = Intent(context, CallActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_ACTION, action)
-            putExtra(EXTRA_MESSAGE_ID, messageId)
-            putExtra(EXTRA_CHAT_NUMBER, chatNumber)
-            putExtra(EXTRA_ROOM_ID, roomId)
-            putExtra(EXTRA_SENDER_NAME, senderName)
+            if (!messageId.isNullOrBlank()) putExtra(EXTRA_MESSAGE_ID, messageId)
+            if (!chatNumber.isNullOrBlank()) putExtra(EXTRA_CHAT_NUMBER, chatNumber)
+            if (!roomId.isNullOrBlank()) putExtra(EXTRA_ROOM_ID, roomId)
+            if (!senderName.isNullOrBlank()) putExtra(EXTRA_SENDER_NAME, senderName)
         }
     }
 }
