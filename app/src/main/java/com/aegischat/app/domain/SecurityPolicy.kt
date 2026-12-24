@@ -103,22 +103,37 @@ object BackupExporter {
     fun fileName(mainNumber: String): String = "squall-keys-backup-$mainNumber.json"
 }
 
-/** Canonical security number (12 groups of 5 digits) and key fingerprint. */
+/** Canonical safety number SQUALL-SN-v2: 5200 SHA-256 rounds, 12 groups of 5 digits. */
 object SecurityNumber {
+    const val PREFIX = "SQUALL-SN-v2|"
+    const val ROUNDS = 5200
+
     fun groups(localPublicKeyB64: String, peerPublicKeyB64: String): List<String> {
-        val canonical = listOf(localPublicKeyB64, peerPublicKeyB64).sorted().joinToString("|")
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+        val canonical = PREFIX + listOf(localPublicKeyB64, peerPublicKeyB64).sorted().joinToString("|")
+        var bytes = sha256(canonical.toByteArray(Charsets.UTF_8))
+        for (i in 0 until ROUNDS - 1) {
+            val round = ByteArray(bytes.size + 4)
+            System.arraycopy(bytes, 0, round, 0, bytes.size)
+            round[bytes.size] = ((i ushr 24) and 0xff).toByte()
+            round[bytes.size + 1] = ((i ushr 16) and 0xff).toByte()
+            round[bytes.size + 2] = ((i ushr 8) and 0xff).toByte()
+            round[bytes.size + 3] = (i and 0xff).toByte()
+            bytes = sha256(round)
+        }
         return (0 until 12).map { i ->
-            val value = ((digest[i * 2].toInt() and 0xFF) shl 8) or (digest[i * 2 + 1].toInt() and 0xFF)
+            val value = ((bytes[i * 2].toInt() and 0xFF) shl 8) or (bytes[i * 2 + 1].toInt() and 0xFF)
             (value % 100000).toString().padStart(5, '0')
         }
     }
 
     fun fingerprint(publicKeyB64: String): String {
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(publicKeyB64.toByteArray(Charsets.UTF_8))
+        val digest = sha256(publicKeyB64.toByteArray(Charsets.UTF_8))
         val hex = digest.joinToString("") { "%02x".format(it) }.take(16).uppercase()
         return hex.chunked(4).joinToString(" ")
     }
+
+    private fun sha256(data: ByteArray): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").digest(data)
 }
 
 enum class KeyVerificationState { UNVERIFIED, VERIFIED, CHANGED, UNAVAILABLE }

@@ -41,7 +41,6 @@ class SquallMessagingService : FirebaseMessagingService() {
             notificationBody = message.notification?.body,
             fallbackMessageId = message.messageId,
         )
-        val chatNumber = parsed.chatNumber
         val roomId = parsed.roomId
         val messageId = parsed.messageId
 
@@ -51,25 +50,21 @@ class SquallMessagingService : FirebaseMessagingService() {
             IncomingCallRinger.start(applicationContext)
             container.notifications.showIncomingCallNotification(
                 messageId = messageId,
-                chatNumber = chatNumber,
                 roomId = roomId,
-                senderName = parsed.senderName,
             )
             if (container.repository.session != null) {
                 // Warm process: let the pending/WS flow resolve the offer; CallActivity opens the UI.
                 runCatching {
-                    startActivity(CallActivity.intent(applicationContext, CallActivity.ACTION_OPEN, messageId, chatNumber, roomId, parsed.senderName))
+                    startActivity(CallActivity.intent(applicationContext, CallActivity.ACTION_OPEN, messageId, null, roomId, null))
                 }
             }
             return
         }
 
-        // Support ticket answer push (no chat_number, title "SQUALL Support"): open ticket area, never chat 11111111.
         if (parsed.isSupport) {
             container.notifications.showMessageNotification(
-                title = parsed.title.ifBlank { "SQUALL Support" },
-                body = parsed.body.ifBlank { "Neue Support-Antwort erhalten" },
-                chatNumber = null,
+                title = "SQUALL",
+                body = "Neue Nachricht",
                 roomId = null,
                 messageId = messageId,
                 support = true,
@@ -79,18 +74,12 @@ class SquallMessagingService : FirebaseMessagingService() {
 
         // Deduplicate against the currently open chat and WS updates.
         val active = container.repository.activeRoomId
-        val isActiveChat = container.repository.appInForeground && (
-            (active != null && active == roomId) ||
-                (chatNumber != null && active == chatNumber)
-            )
+        val isActiveChat = container.repository.appInForeground && active != null && active == roomId
         if (isActiveChat) return
 
-        val unlocked = container.repository.session != null
-        val previewEnabled = container.settings.notificationPreview.value && unlocked
         container.notifications.showMessageNotification(
-            title = if (previewEnabled) parsed.title else "SQUALL",
-            body = FcmParser.previewBody(parsed.body, previewEnabled),
-            chatNumber = chatNumber,
+            title = "SQUALL",
+            body = "Neue Nachricht",
             roomId = roomId,
             messageId = messageId,
         )

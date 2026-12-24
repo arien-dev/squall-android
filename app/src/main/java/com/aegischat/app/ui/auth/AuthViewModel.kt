@@ -1,17 +1,12 @@
 package com.aegischat.app.ui.auth
 
-import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.aegischat.app.AppContainer
 import com.aegischat.app.SquallApp
-import com.aegischat.app.data.api.ApiException
 import com.aegischat.app.data.api.ErrorMapper
-import com.aegischat.app.data.passkey.PasskeyException
-import com.aegischat.app.data.passkey.PasskeyManager
 import com.aegischat.app.data.session.SessionData
-import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -88,49 +83,8 @@ class AuthViewModel(private val container: AppContainer) : ViewModel() {
                 _state.value = _state.value.copy(
                     loading = false,
                     status = null,
-                    error = ErrorMapper.networkMessage(e),
+                    error = ErrorMapper.loginMessage(e),
                 )
-            }
-        }
-    }
-
-    /**
-     * WebAuthn/Passkey login via Credential Manager. The account password is still required to
-     * unwrap the E2EE private key, because the server stores it password-encrypted.
-     */
-    fun loginWithPasskey(context: Context, baseUrl: String) {
-        val s = _state.value
-        if (s.loading) return
-        if (s.password.isBlank()) {
-            _state.value = s.copy(
-                error = "Für die Entschlüsselung deines privaten Chat-Schlüssels wird dein Passwort benötigt. " +
-                    "Bitte Passwort eingeben und dann erneut „Mit Passkey anmelden“ wählen.",
-            )
-            return
-        }
-        _state.value = s.copy(loading = true, error = null, status = "Passkey-Anmeldung läuft …")
-        viewModelScope.launch {
-            try {
-                val identifier = s.identifier.trim()
-                val flow = container.api.passkeyLoginOptions(identifier)
-                val assertionJson = PasskeyManager.getAssertion(context, flow.options.toString(), baseUrl)
-                val credential = container.api.json.parseToJsonElement(assertionJson).jsonObject
-                val response = container.api.passkeyLoginVerify(flow.flowId, credential)
-                val session = container.repository.completePasskeyLogin(response, identifier, s.password)
-                _state.value = _state.value.copy(
-                    loading = false,
-                    status = null,
-                    loginSession = session,
-                    password = "",
-                )
-            } catch (e: Exception) {
-                val message = when {
-                    e is PasskeyException -> e.message ?: "Passkey-Anmeldung fehlgeschlagen."
-                    e is ApiException && (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501 || e.statusCode == 400 || e.statusCode == 403) ->
-                        "Passkeys sind noch nicht freigeschaltet (assetlinks.json/Server-Konfiguration prüfen)."
-                    else -> ErrorMapper.networkMessage(e)
-                }
-                _state.value = _state.value.copy(loading = false, status = null, error = message)
             }
         }
     }

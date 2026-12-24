@@ -25,7 +25,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Numbers
 import androidx.compose.material.icons.filled.Visibility
@@ -45,7 +44,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -449,23 +447,6 @@ private fun LoginForm(viewModel: AuthViewModel, state: AuthUiState) {
         loading = state.loading,
         icon = Icons.Filled.Lock,
         modifier = Modifier.fillMaxWidth(),
-    )
-    Spacer(Modifier.height(6.dp))
-    val context = LocalContext.current
-    TextButton(
-        onClick = { viewModel.loginWithPasskey(context, BuildConfig.API_BASE_URL) },
-        enabled = !state.loading,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Icon(Icons.Filled.Fingerprint, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.width(8.dp))
-        Text("Mit Passkey anmelden", color = colors.accent, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-    }
-    Text(
-        "Passkey nutzt deinen Gerätespeicher; dein Passwort wird weiterhin zum Entschlüsseln deines Chat-Schlüssels benötigt.",
-        color = colors.secondary,
-        fontSize = 12.sp,
-        modifier = Modifier.padding(top = 2.dp),
     )
 }
 

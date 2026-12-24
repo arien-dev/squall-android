@@ -1,27 +1,28 @@
 /**
- * Worker change 3.3.1 (SQUALL-Messenger / src/push.js).
+ * Worker change (SQUALL-Messenger / src/push.js).
  * Merge this buildFcmMessage into the existing push.js and export it for tests.
  *
- * Call pushes are DATA-ONLY (no notification / android.notification block) so the
- * Android app receives onMessageReceived even when killed/backgrounded and can post
- * a CallStyle notification with fullScreenIntent. Every data value is a string.
+ * Privacy-preserving push (December 2026 security update):
+ * - Only type, room_id and message_id are sent in FCM data.
+ * - No sender names, chat numbers, message texts, titles or bodies are ever included.
+ * - Notification title/body are always generic ("SQUALL" / "Neue Nachricht" / "Eingehender Anruf").
+ * - Call pushes are DATA-ONLY (no notification / android.notification block) so Android
+ *   receives onMessageReceived even when killed/backgrounded and posts a CallStyle notification.
  */
 export function buildFcmMessage(token, payloadObj) {
   const payload = payloadObj || {};
-  const type = payload.type || "message";
+  const rawType = String(payload.type || "message").toLowerCase();
+  const type = ["message", "call", "support"].includes(rawType) ? rawType : "message";
+  const data = {
+    type,
+    room_id: String(payload.room_id ?? ""),
+    message_id: String(payload.message_id ?? ""),
+  };
   if (type === "call") {
     return {
       message: {
         token,
-        data: {
-          type: "call",
-          chat_number: String(payload.chat_number ?? ""),
-          room_id: String(payload.room_id ?? ""),
-          message_id: String(payload.message_id ?? ""),
-          sender_name: String(payload.sender_name ?? ""),
-          title: String(payload.title ?? ""),
-          body: String(payload.body ?? ""),
-        },
+        data,
         android: { priority: "high", ttl: "60s" },
       },
     };
@@ -30,17 +31,10 @@ export function buildFcmMessage(token, payloadObj) {
     message: {
       token,
       notification: {
-        title: String(payload.title ?? "SQUALL"),
-        body: String(payload.body ?? ""),
+        title: "SQUALL",
+        body: "Neue Nachricht",
       },
-      data: {
-        type: String(type),
-        chat_number: String(payload.chat_number ?? ""),
-        room_id: String(payload.room_id ?? ""),
-        message_id: String(payload.message_id ?? ""),
-        title: String(payload.title ?? ""),
-        body: String(payload.body ?? ""),
-      },
+      data,
       android: {
         priority: "high",
         notification: { channel_id: "aegis_messages" },

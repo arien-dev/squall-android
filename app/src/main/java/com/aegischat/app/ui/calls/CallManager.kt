@@ -242,10 +242,10 @@ class CallManager(
                     IncomingCallRinger.start(context)
                     val notif = (context.applicationContext as? com.aegischat.app.SquallApp)?.container?.notifications
                     val msgId = repository.lastCallOfferMessageId
-                    notif?.showIncomingCallNotification(msgId, peer, null, null)
+                    notif?.showIncomingCallNotification(msgId, null, null, null)
                     runCatching {
                         context.startActivity(
-                            com.aegischat.app.ui.calls.CallActivity.intent(context, CallActivity.ACTION_OPEN, msgId, peer, null, null),
+                            com.aegischat.app.ui.calls.CallActivity.intent(context, CallActivity.ACTION_OPEN, msgId, null, null, null),
                         )
                     }
                     timeoutJob?.cancel()
@@ -439,13 +439,23 @@ class CallManager(
 
     private fun createPeerConnection() {
         val pcFactory = ensureFactory()
-        val iceServers = listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
-        )
+        val turn = repository.currentTurnCredentials()
+        val iceServers = turn.iceServers.mapNotNull { server ->
+            runCatching {
+                val builder = PeerConnection.IceServer.builder(server.urls)
+                server.username?.takeIf { it.isNotBlank() }?.let { builder.setUsername(it) }
+                server.credential?.takeIf { it.isNotBlank() }?.let { builder.setPassword(it) }
+                builder.createIceServer()
+            }.getOrNull()
+        }
         val config = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            iceTransportsType = if (turn.relayRecommended) {
+                PeerConnection.IceTransportsType.RELAY
+            } else {
+                PeerConnection.IceTransportsType.ALL
+            }
         }
         remoteDescriptionSet = false
         pendingCandidates.clear()

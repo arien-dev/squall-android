@@ -30,7 +30,12 @@ class AppContainer(val appContext: Application) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val notifications = NotificationHelper(appContext)
     private var repoRef: ChatRepository? = null
-    val realtime = RealtimeClient(httpClient, api.wsUrl, { repoRef?.session?.accessToken }, appScope)
+    val realtime = RealtimeClient(
+        httpClient = httpClient,
+        wsUrl = api.wsUrl,
+        ticketProvider = { runCatching { api.createWsTicket() }.getOrNull() },
+        scope = appScope,
+    )
     val repository = ChatRepository(api, db, settings, cache, realtime).also { repoRef = it }
     val callManager = CallManager(appContext, repository, settings)
     val groupCallManager = GroupCallManager(appContext, repository, settings) {
@@ -50,6 +55,9 @@ class SquallApp : Application() {
         super.onCreate()
         container = AppContainer(this)
         container.notifications.ensureChannels()
+        com.aegischat.app.security.WebViewSecurity.configureDebugging(BuildConfig.DEBUG)
+        runCatching { com.aegischat.app.security.WebViewSecurity.clearLegacyPasskeyData(this) }
+        runCatching { container.notifications.clearLegacyPii() }
         if (BuildConfig.HAS_FIREBASE) {
             runCatching {
                 if (FirebaseApp.getApps(this).isEmpty()) {
@@ -76,6 +84,9 @@ class SquallApp : Application() {
             runCatching { container.repository.clearLocalData() }
             runCatching { container.vault.clearAll() }
             runCatching { container.notifications.cancelAll() }
+            runCatching { container.notifications.clearLegacyPii() }
+            runCatching { com.aegischat.app.security.WebViewSecurity.clearStorage(app) }
+            runCatching { com.aegischat.app.security.WebViewSecurity.clearLegacyPasskeyData(app) }
             runCatching { pre.clear() }
             runCatching { container.settings.setBiometricEnabled(false) }
             runCatching { container.settings.setPushEnabled(false) }

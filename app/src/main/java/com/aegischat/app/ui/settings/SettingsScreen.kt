@@ -145,7 +145,13 @@ fun SettingsScreen(
         }
     }
 
-    LaunchedEffect(Unit) { viewModel.loadPasskeys() }
+    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val bytes = runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+            val mime = context.contentResolver.getType(uri) ?: "image/*"
+            if (bytes != null) viewModel.uploadAvatar(bytes, mime)
+        }
+    }
 
     var showPasscodeDialog by remember { mutableStateOf(false) }
     var showDeactivate by remember { mutableStateOf(false) }
@@ -185,7 +191,7 @@ fun SettingsScreen(
                 // Profile summary
                 SquallCard(Modifier.fillMaxWidth(), corner = 14.dp) {
                     Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        SquallAvatar(name = session?.displayName ?: "S", size = 54.dp, avatarUrl = session?.profile?.avatarUrl)
+                        SquallAvatar(name = session?.displayName ?: "S", size = 54.dp, avatarUrl = state.avatarUrl.ifBlank { session?.profile?.avatarUrl })
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text(session?.displayName ?: "", color = colors.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
@@ -207,18 +213,22 @@ fun SettingsScreen(
                 if (!feedback.isNullOrBlank()) {
                     Text(feedback ?: "", color = colors.secondary, fontSize = 13.sp)
                 }
-                if (!state.passkeyMessage.isNullOrBlank()) {
-                    Text(state.passkeyMessage ?: "", color = colors.accent, fontSize = 13.sp)
-                }
-                if (!state.passkeyError.isNullOrBlank()) {
-                    Text(state.passkeyError ?: "", color = colors.danger, fontSize = 13.sp)
-                }
 
                 SquallSettingsGroup(title = "Profil") {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         SquallTextField(value = state.displayName, onValueChange = viewModel::onDisplayNameChange, label = "Anzeigename")
                         SquallTextField(value = state.bio, onValueChange = viewModel::onBioChange, label = "Bio")
-                        SquallTextField(value = state.avatarUrl, onValueChange = viewModel::onAvatarUrlChange, label = "Avatar-URL")
+                        PrimaryButton(
+                            text = if (state.avatarBusy) "Profilbild wird hochgeladen …" else "Profilbild auswählen",
+                            onClick = { if (!state.avatarBusy) avatarPicker.launch("image/*") },
+                            enabled = !state.avatarBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            "Bilder werden intern über /api/avatars/<ID> geladen (max. 512 KB). Externe Avatar-URLs werden nicht verwendet.",
+                            color = colors.secondary,
+                            fontSize = 12.sp,
+                        )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text("Profil teilen", color = colors.text, fontSize = 16.sp)
@@ -250,7 +260,7 @@ fun SettingsScreen(
                     ThinDivider()
                     SettingsRow(
                         title = "Nachrichten-Padding",
-                        subtitle = "Füllt Nachrichten auf 2048/1024 Byte auf (optional)",
+                        subtitle = "Füllt Nachrichten auf 512-Byte-Buckets auf",
                         trailing = {
                             Switch(checked = paddingEnabled, onCheckedChange = { appViewModel.setPaddingEnabled(it) })
                         },
@@ -258,21 +268,6 @@ fun SettingsScreen(
                 }
 
                 SquallSettingsGroup(title = "Sicherheit") {
-                    SettingsRow(
-                        title = "Passkey hinzufügen",
-                        subtitle = when {
-                            state.passkeyBusy -> "Passkey wird erstellt …"
-                            else -> "Anmeldung per Gerätespeicher/Fingerabdruck; Passwort bleibt für den Chat-Schlüssel nötig"
-                        },
-                        icon = Icons.Filled.Fingerprint,
-                        trailing = {
-                            if (state.passkeyBusy) {
-                                androidx.compose.material3.CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
-                            }
-                        },
-                        onClick = { if (!state.passkeyBusy) viewModel.addPasskey(context, BuildConfig.API_BASE_URL) },
-                    )
-                    ThinDivider()
                     SettingsRow(
                         title = "App-Passcode ändern",
                         icon = Icons.Filled.Person,
@@ -485,24 +480,6 @@ fun SettingsScreen(
                             fullScreenAllowed = appViewModel.container.notifications.canUseFullScreenIntent()
                         },
                     )
-                }
-
-                SquallSettingsGroup(title = "Passkeys") {
-                    SettingsRow(
-                        title = "Passkey hinzufügen",
-                        subtitle = if (state.passkeysLoading) "Lade …" else "${state.passkeys.size} Passkey(s) auf dem Server",
-                        icon = Icons.Filled.Fingerprint,
-                        onClick = { if (!state.passkeyBusy) viewModel.addPasskey(context, BuildConfig.API_BASE_URL) },
-                    )
-                    state.passkeys.forEach { pk ->
-                        ThinDivider()
-                        SettingsRow(
-                            title = pk.name ?: "Passkey",
-                            subtitle = "Entfernen",
-                            destructive = true,
-                            onClick = { viewModel.deletePasskey(pk.id) },
-                        )
-                    }
                 }
 
                 if (appState.session?.profile?.isAdmin == true) {

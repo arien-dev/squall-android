@@ -1,5 +1,8 @@
 package com.aegischat.app
 
+import com.aegischat.app.data.api.ApiException
+import com.aegischat.app.data.api.AvatarUrls
+import com.aegischat.app.data.api.ErrorMapper
 import com.aegischat.app.data.crypto.CryptoEngine
 import com.aegischat.app.data.session.VaultCrypto
 import com.aegischat.app.domain.BackupExporter
@@ -92,8 +95,17 @@ class SecurityAndFeaturesTest {
         assertEquals(12, groups.size)
         assertTrue(groups.all { it.length == 5 && it.all(Char::isDigit) })
         assertEquals(groups, reversed)
-        val expectedHash = java.security.MessageDigest.getInstance("SHA-256")
-            .digest("AAAA|BBBB".toByteArray(Charsets.UTF_8))
+        var expectedHash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("SQUALL-SN-v2|AAAA|BBBB".toByteArray(Charsets.UTF_8))
+        for (i in 0 until 5199) {
+            val round = ByteArray(expectedHash.size + 4)
+            System.arraycopy(expectedHash, 0, round, 0, expectedHash.size)
+            round[expectedHash.size] = ((i ushr 24) and 0xff).toByte()
+            round[expectedHash.size + 1] = ((i ushr 16) and 0xff).toByte()
+            round[expectedHash.size + 2] = ((i ushr 8) and 0xff).toByte()
+            round[expectedHash.size + 3] = (i and 0xff).toByte()
+            expectedHash = java.security.MessageDigest.getInstance("SHA-256").digest(round)
+        }
         val expectedFirst = (((expectedHash[0].toInt() and 0xFF) shl 8) or (expectedHash[1].toInt() and 0xFF)) % 100000
         assertEquals(expectedFirst.toString().padStart(5, '0'), groups[0])
         val fp = SecurityNumber.fingerprint("x")
@@ -182,7 +194,7 @@ class SecurityAndFeaturesTest {
     }
 
     @Test
-    fun fcmPayloadParsingAndCallTitle() {
+    fun fcmPayloadIsGenericAndPiiFree() {
         val call = FcmParser.parse(
             data = mapOf(
                 "type" to "call",
@@ -190,35 +202,62 @@ class SecurityAndFeaturesTest {
                 "room_id" to "r1",
                 "message_id" to "m1",
                 "sender_name" to "Alice",
-                "title" to "Eingehender Anruf",
-                "body" to "",
+                "title" to "Alice",
+                "body" to "geheimer Text",
             ),
+            notificationTitle = "Alice",
+            notificationBody = "geheimer Text",
         )
         assertTrue(call.isCall)
         assertFalse(call.isSupport)
-        assertEquals("12345678", call.chatNumber)
+        assertEquals("r1", call.roomId)
         assertEquals("m1", call.messageId)
-        assertEquals("Alice", call.senderName)
-        assertEquals("Alice", FcmParser.callTitle(call.senderName))
+        assertEquals("Eingehender Anruf", call.title)
+        assertEquals("Eingehender Anruf", call.body)
+        assertEquals("Eingehender Anruf", FcmParser.callTitle("Alice"))
         assertEquals("Eingehender Anruf", FcmParser.callTitle(null))
         assertEquals("Gruppenanruf", FcmParser.callTitle("", groupIdPresent = true))
 
         val support = FcmParser.parse(
-            data = mapOf("type" to "message", "title" to "SQUALL Support", "body" to "Neue Support-Antwort erhalten"),
+            data = mapOf("type" to "support", "title" to "SQUALL Support", "body" to "Neue Support-Antwort erhalten"),
             fallbackMessageId = "fallback",
         )
         assertTrue(support.isSupport)
-        assertNull(support.chatNumber)
+        assertEquals("SQUALL", support.title)
+        assertEquals("Neue Nachricht", support.body)
         assertEquals("fallback", support.messageId)
 
-        val msg = FcmParser.parse(mapOf("type" to "message", "chat_number" to "87654321", "body" to "Hallo   \n Welt"))
+        val msg = FcmParser.parse(mapOf("type" to "message", "chat_number" to "87654321", "sender_name" to "Bob", "body" to "Hallo   \n Welt"))
         assertFalse(msg.isCall)
-        assertEquals("87654321", msg.chatNumber)
+        assertFalse(msg.isSupport)
+        assertNull(msg.roomId)
+        assertEquals("SQUALL", msg.title)
+        assertEquals("Neue Nachricht", msg.body)
 
         assertEquals("Neue Nachricht", FcmParser.previewBody("Geheim", previewEnabled = false))
-        val preview = FcmParser.previewBody("  " + "x".repeat(200) + "  ", previewEnabled = true)
-        assertEquals(140, preview.length)
-        assertEquals("Neue Nachricht", FcmParser.previewBody("   ", previewEnabled = true))
+        assertEquals("Neue Nachricht", FcmParser.previewBody("Geheim", previewEnabled = true))
+    }
+
+    @Test
+    fun externalAvatarsAreRejectedAndLoginErrorsAreGeneric() {
+        assertEquals("/api/avatars/u1", AvatarUrls.normalize("/api/avatars/u1"))
+        assertNull(AvatarUrls.normalize("https://evil.example/avatar.png"))
+        assertNull(AvatarUrls.normalize("//evil.example/avatar.png"))
+        assertNull(AvatarUrls.normalize("/api/avatars/../../secret"))
+        assertNull(AvatarUrls.normalize("/api/avatars/"))
+        assertFalse(AvatarUrls.isSafe("http://squall.arien-dev.de/api/avatars/u1"))
+        assertEquals(
+            ErrorMapper.GENERIC_LOGIN_ERROR,
+            ErrorMapper.loginMessage(ApiException("Konto gesperrt", 403, "account disabled")),
+        )
+        assertEquals(
+            ErrorMapper.GENERIC_LOGIN_ERROR,
+            ErrorMapper.loginMessage(ApiException("Nicht gefunden", 404, "user not found")),
+        )
+        assertEquals(
+            ErrorMapper.GENERIC_LOGIN_ERROR,
+            ErrorMapper.loginMessage(ApiException("Falsch", 401, null)),
+        )
     }
 
     @Test

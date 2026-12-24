@@ -268,6 +268,10 @@ class AppViewModel(
     }
 
     fun onUnlocked(session: SessionData) {
+        if (session.isExpired()) {
+            viewModelScope.launch { onUnauthorized() }
+            return
+        }
         settings.failedAttempts = 0
         settings.lastFailureAt = 0L
         val clean = session.copy(accountPassword = null)
@@ -599,6 +603,8 @@ class AppViewModel(
                 runCatching { vault.clearAll() }
                 runCatching { preUnlock.clear() }
                 runCatching { container.notifications.cancelAll() }
+                runCatching { container.notifications.clearLegacyPii() }
+                runCatching { com.aegischat.app.security.WebViewSecurity.clearStorage(app) }
                 repository.applySession(null)
                 settings.setBiometricEnabled(false)
                 if (!identifier.isNullOrBlank()) settings.savedIdentifier = identifier

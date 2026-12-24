@@ -1,8 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Network security policy:
+  - cleartext traffic is disabled globally
+  - squall.arien-dev.de uses SPKI pinning (current leaf + backup intermediate CA pin)
+  Pins verified 2026-12-24 against the live certificate chain:
+    leaf CN=arien-dev.de, issuer Google Trust Services WE1, valid 2026-12-17..2027-02-15
+    backup pin: intermediate WE1 (issuer GTS Root R4, valid until 2029-02-20)
+  The leaf pin must be updated on certificate rotation; the backup pin (intermediate WE1)
+  remains valid until 2029-02-20, after which both pins and the expiration must be updated.
+-->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">squall.arien-dev.de</domain>
+        <pin-set expiration="2029-02-20">
+            <pin digest="SHA-256">Xh6aP6OBLA/DLmIN6dXiS4O+ALWvMKJ0hpspIeuC6is=</pin>
+            <pin digest="SHA-256">kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=</pin>
+        </pin-set>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
 </network-security-config>

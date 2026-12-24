@@ -8,9 +8,20 @@ open class ApiException(
     val serverError: String? = null,
 ) : Exception(message)
 
-class UnauthorizedException(message: String = "Sitzung abgelaufen. Bitte erneut anmelden.") : ApiException(message, 401)
+class UnauthorizedException(message: String = "Sitzung abgelaufen. Bitte erneut anmelden.", statusCode: Int = 401) : ApiException(message, statusCode)
+
+class SessionRevokedException(message: String = "Sitzung wurde vom Server widerrufen. Bitte erneut anmelden.") : ApiException(message, 401, "session_revoked")
 
 object ErrorMapper {
+    const val GENERIC_LOGIN_ERROR = "Nutzername, ID oder Passwort ist falsch."
+
+    /** Never reveals whether identifier, password or account state caused a login failure. */
+    fun loginMessage(e: Throwable): String = when (e) {
+        is ApiException -> if (e.statusCode in 400..403 || e.serverError != null) GENERIC_LOGIN_ERROR else networkMessage(e)
+        is IOException -> networkMessage(e)
+        else -> GENERIC_LOGIN_ERROR
+    }
+
     fun httpMessage(status: Int, serverError: String?): String {
         if (!serverError.isNullOrBlank()) return germanize(serverError)
         return when (status) {
@@ -31,7 +42,7 @@ object ErrorMapper {
         val lower = message.lowercase()
         return when {
             lower.contains("invalid credentials") || lower.contains("invalid password") -> "Nutzername, ID oder Passwort ist falsch."
-            lower.contains("user not found") -> "Konto nicht gefunden."
+            lower.contains("user not found") -> GENERIC_LOGIN_ERROR
             lower.contains("username taken") || lower.contains("already exists") -> "Dieser Nutzername ist bereits vergeben."
             lower.contains("invite") -> message
             lower.contains("unauthorized") || lower.contains("session") -> "Sitzung abgelaufen. Bitte erneut anmelden."
