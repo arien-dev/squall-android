@@ -9,3 +9,4 @@ Offizielles Android-Repository für den **SQUALL Messenger**.
 - **Main Repository:** [arien-dev/squall-messenger](https://github.com/arien-dev/squall-messenger)
 - **Web-Version (Online SQUALL):** [squall.arien-dev.de](https://squall.arien-dev.de)
 - **Projektinfos:** [arien-dev.de/projekte/squall](https://arien-dev.de/projekte/squall)
+- **Linux Client** [arien-dev/squall-linux](https://github.com/arien-dev/squall-linux)
